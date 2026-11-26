@@ -116,7 +116,8 @@ public final class KeyValueArr {
 					break;
 				}
 			}
-			if ( NO_VALIDATE || x.epoch == e ) return found;
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return found;
 		}
 		return readUnderLock( key );
 	}
@@ -139,10 +140,14 @@ public final class KeyValueArr {
 			int e = x.epoch;
 			if ( (e & 1) != 0 ) continue;
 			int n = x.count;
-			if ( index > n ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
+			if ( index > n ) {
+				if ( h == x && x.epoch == e ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
+				continue;
+			}
 			Object[] d = x.data;
 			Object v = ELEMENT.getAcquire( d, (index - 1) * 2 + 1 );
-			if ( NO_VALIDATE || x.epoch == e ) return v;
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return v;
 		}
 		return positionUnderLock( index );
 	}
@@ -167,7 +172,8 @@ public final class KeyValueArr {
 			Object[] d = x.data;
 			List<String> out = new ArrayList<String>( n );
 			for ( int i = 0; i < n; i++ ) out.add( (String) ELEMENT.getAcquire( d, i * 2 ) );
-			if ( NO_VALIDATE || x.epoch == e ) return out;
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return out;
 		}
 		return keysUnderLock();
 	}
@@ -175,7 +181,7 @@ public final class KeyValueArr {
 	int size() {
 		Holder x = h;
 		if ( x.map != null ) return x.map.size();
-		return published ? x.count : x.count;
+		return x.count;
 	}
 
 	private Object mapRead( Map<String, Object> map, String key ) {
@@ -260,30 +266,34 @@ public final class KeyValueArr {
 				x.map.put( key, value );
 				return;
 			}
-			// grow first: growth publishes a NEW holder, as ArrayImpl does, so the odd epoch below belongs to the
-			// holder readers will see and the old array stays frozen for anyone already scanning it
 			int n = x.count;
-			if ( n * 2 >= x.data.length ) {
-				Object[] nd = new Object[n * 4];
-				System.arraycopy( x.data, 0, nd, 0, n * 2 );
-				x = new Holder( nd, n, 0, null );
-				h = x;
-			}
-			int e = x.epoch;
-			EPOCH.setOpaque( x, e + 1 );
-			// the odd epoch must be visible before any slot store, as StampedLock.tryAcquireWrite (ArrayImpl.java:586)
-			VarHandle.storeStoreFence();
+			Object[] d = x.data;
 			for ( int i = 0; i < n; i++ ) {
-				if ( key.equals( x.data[i * 2] ) ) {
-					ELEMENT.setRelease( x.data, i * 2 + 1, value );
+				if ( key.equals( d[ i * 2 ] ) ) {
+					int e = x.epoch;
+					EPOCH.setOpaque( x, e + 1 );
+					// the odd epoch must be visible before any slot store, as StampedLock.tryAcquireWrite (ArrayImpl.java:586)
+					VarHandle.storeStoreFence();
+					ELEMENT.setRelease( d, i * 2 + 1, value );
 					EPOCH.setRelease( x, e + 2 );
 					return;
 				}
 			}
-			ELEMENT.setRelease( x.data, n * 2, key );
-			ELEMENT.setRelease( x.data, n * 2 + 1, value );
-			COUNT.setRelease( x, n + 1 );
-			EPOCH.setRelease( x, e + 2 );
+			// an append needs no odd epoch: both slots are released before count, so a reader that sees
+			// count++ also sees the pair, and the epoch never changes
+			if ( ( n + 1 ) * 2 <= d.length ) {
+				ELEMENT.setRelease( d, n * 2, key );
+				ELEMENT.setRelease( d, n * 2 + 1, value );
+				COUNT.setRelease( x, n + 1 );
+				return;
+			}
+			// growth publishes a NEW holder carrying the new pair, as ArrayImpl does: one volatile write,
+			// no odd-epoch window, and the old array stays frozen for anyone already scanning it
+			Object[] nd = new Object[Math.max( n * 4, d.length )];
+			System.arraycopy( d, 0, nd, 0, n * 2 );
+			nd[ n * 2 ] = key;
+			nd[ n * 2 + 1 ] = value;
+			h = new Holder( nd, n + 1, 0, null );
 		}
 		finally {
 			unlock();
@@ -316,26 +326,26 @@ public final class KeyValueArr {
 		try {
 			Holder x = h;
 			if ( x.map != null ) return x.map.remove( key ) != null;
-			int e = x.epoch;
-			// the odd epoch must be visible before the shift, as ArrayImpl.java:585-586
-			EPOCH.setOpaque( x, e + 1 );
-			VarHandle.storeStoreFence();
 			Object[] d = x.data;
 			int n = x.count;
 			for ( int i = 0; i < n; i++ ) {
-				if ( key.equals( d[i * 2] ) ) {
+				if ( key.equals( d[ i * 2 ] ) ) {
+					int e = x.epoch;
+					// the odd epoch must be visible before the shift, as ArrayImpl.java:585-586
+					EPOCH.setOpaque( x, e + 1 );
+					VarHandle.storeStoreFence();
 					for ( int j = i; j < n - 1; j++ ) {
-						ELEMENT.setRelease( d, j * 2, d[j * 2 + 2] );
-						ELEMENT.setRelease( d, j * 2 + 1, d[j * 2 + 3] );
+						ELEMENT.setRelease( d, j * 2, d[ j * 2 + 2 ] );
+						ELEMENT.setRelease( d, j * 2 + 1, d[ j * 2 + 3 ] );
 					}
-					ELEMENT.setRelease( d, (n - 1) * 2, null );
-					ELEMENT.setRelease( d, (n - 1) * 2 + 1, null );
+					ELEMENT.setRelease( d, ( n - 1 ) * 2, null );
+					ELEMENT.setRelease( d, ( n - 1 ) * 2 + 1, null );
 					COUNT.setRelease( x, n - 1 );
 					EPOCH.setRelease( x, e + 2 );
 					return true;
 				}
 			}
-			EPOCH.setRelease( x, e + 2 );
+			// a miss changes nothing, so concurrent readers stay valid
 			return false;
 		}
 		finally {
@@ -354,6 +364,9 @@ public final class KeyValueArr {
 		try {
 			Holder x = h;
 			if ( x.map != null ) return;
+			// Lucee port: ordered=false is LocalImpl (TYPE_REGULAR), which takes MapFactory.getConcurrentMap()
+			// (ConcurrentHashMapNullSupportJDK) for lock-free reads and native null support, not a synchronizedMap
+			// wrap; ordered=true is ArgumentImpl (TYPE_LINKED_NOT_SYNC), which must keep declaration order
 			Map<String, Object> map = ordered ? new LinkedHashMap<String, Object>() : new java.util.HashMap<String, Object>();
 			for ( int i = 0; i < x.count; i++ ) map.put( (String) x.data[i * 2], x.data[i * 2 + 1] );
 			h = new Holder( new Object[0], 0, 0, Collections.synchronizedMap( map ) );

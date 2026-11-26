@@ -20,7 +20,7 @@ import org.openjdk.jmh.annotations.Warmup;
  */
 @BenchmarkMode( org.openjdk.jmh.annotations.Mode.AverageTime )
 @OutputTimeUnit( TimeUnit.NANOSECONDS )
-@State( org.openjdk.jmh.annotations.Scope.Thread )
+@State( org.openjdk.jmh.annotations.Scope.Benchmark )
 @Warmup( iterations = 3 )
 @Measurement( iterations = 3 )
 @Fork( 3 )
@@ -29,12 +29,13 @@ public class ReadBench {
 	@Param( { "1", "5", "13", "30", "50" } )
 	int size;
 
-	@Param( { "1", "16" } )
-	int threads;
-
 	KeyValueArr plain;
 	KeyValueArr bound;
 	MapArr wrapped;
+
+	String[] lookupKeys;
+	// plain field, racy increment: it only picks a lookup key, and any race lands on a valid index
+	int cursor;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
@@ -48,10 +49,12 @@ public class ReadBench {
 		}
 		bound.bind();
 		wrapped.bind();
+		lookupKeys = new String[ size ];
+		for ( int i = 0; i < size; i++ ) lookupKeys[ i ] = "k" + ( i + 1 );
 	}
 
 	private String key() {
-		return "k" + ( (int)(Math.abs( java.lang.Thread.currentThread().hashCode() + System.nanoTime() ) % size) + 1 );
+		return lookupKeys[ ( cursor++ & 0x7fffffff ) % size ];
 	}
 
 	@Benchmark
@@ -121,5 +124,17 @@ public class ReadBench {
 	@Benchmark
 	public void putBoundContended() {
 		bound.put( key(), 1 );
+	}
+
+	@Threads( 16 )
+	@Benchmark
+	public void putWrappedContended() {
+		wrapped.put( key(), 1 );
+	}
+
+	@Threads( 16 )
+	@Benchmark
+	public Object getWrappedContended() {
+		return wrapped.get( key() );
 	}
 }

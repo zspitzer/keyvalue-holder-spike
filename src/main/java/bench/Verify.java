@@ -22,6 +22,7 @@ public final class Verify {
 		check( "conversion keeps order and the map view", Verify::conversion );
 		check( "reset clears bound state", Verify::resetClearsPublished );
 		check( "published mode under contention loses nothing", Verify::concurrentBuild );
+		check( "hash collision still resolves the right key", Verify::hashCollision );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -147,6 +148,22 @@ public final class Verify {
 		List<String> keys = a.keys();
 		if ( keys.size() != threads * each ) throw new AssertionError( "keys count mismatch: " + keys.size() );
 		for ( String k: keys ) if ( !k.startsWith( "t" ) ) throw new AssertionError( "corrupt key " + k );
+	}
+
+	private static void hashCollision() {
+		KeyValueArrHashed a = new KeyValueArrHashed( 32 );
+		a.bind();
+		for ( int i = 1; i <= 13; i++ ) a.put( "k" + i, i );
+		// Slot 0 is forced to carry slot 5's hash, so a k6 lookup masks slots 0 and 5 and slot 0 fails equals.
+		a.collideHashes( 5, 0 );
+		eq( a.get( "k6" ), 6, "k6 resolves past the colliding slot 0" );
+		if ( a.get( "k1" ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k1 resolved after its hash was replaced" );
+		a.remove( "k6" );
+		if ( a.get( "k6" ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k6 still present after delete" );
+		eq( a.size(), 12, "size after deleting the colliding pair member" );
+		eq( a.keys(), list( 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13 ), "order after the delete" );
+		eq( a.getAt( 5 ), 5, "positional 5 is k5 after the shift" );
+		if ( a.get( "k1" ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k1 resolves after its hash was replaced by k6's" );
 	}
 
 	private static List<String> list( int... vs ) {

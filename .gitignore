@@ -10,3 +10,8 @@ gc*.log
 
 # JFR recordings (regeneratable, usually big). .jfc config files ARE committed.
 *.jfr
+
+# jcstress result archives and result dirs (regeneratable)
+/jcstress-results-*
+/es/
+/esults/

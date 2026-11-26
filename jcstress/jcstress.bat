@@ -18,4 +18,6 @@ call mvn -q -f "%HERE%pom.xml" -DskipTests package > "%HERE%..\test-output\jcstr
 if errorlevel 1 ( type "%HERE%..\test-output\jcstress-build.txt" & exit /b 1 )
 "%JAVA_HOME%\bin\java" -version > "%HERE%..\test-output\%TAG%.txt" 2>&1
 "%JAVA_HOME%\bin\java" -jar "%HERE%target\jcstress.jar" -m stress -res "%HERE%..\test-output\%TAG%" !ARGS! >> "%HERE%..\test-output\%TAG%.txt" 2>&1
-echo done. RC=%errorlevel%  test-output\%TAG%.txt
+set "RC=!errorlevel!"
+echo done. RC=!RC!  test-output\%TAG%.txt
+if not "!RC!"=="0" exit /b !RC!

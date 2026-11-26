@@ -10,6 +10,7 @@ import org.openjdk.jcstress.annotations.Description;
 import org.openjdk.jcstress.annotations.JCStressTest;
 import org.openjdk.jcstress.annotations.Outcome;
 import org.openjdk.jcstress.annotations.State;
+import org.openjdk.jcstress.infra.results.LL_Result;
 import org.openjdk.jcstress.infra.results.LLL_Result;
 import org.openjdk.jcstress.infra.results.L_Result;
 
@@ -58,9 +59,11 @@ public final class KeyValueStress {
 
 	@JCStressTest
 	@Description( "append publishes [key, value] before count; a reader must never see the key with a stale value" )
-	@Outcome( id = "12, absent, null", expect = ACCEPTABLE, desc = "reader ran before the append" )
-	@Outcome( id = "13, 13, null", expect = ACCEPTABLE_INTERESTING, desc = "append landed between the reads" )
-	@Outcome( id = "13, absent, null", expect = FORBIDDEN, desc = "key visible before its value - half-written pair" )
+	@Outcome( id = "absent, iae, null", expect = ACCEPTABLE, desc = "both reads ran before the append" )
+	@Outcome( id = "absent, 13, null", expect = ACCEPTABLE, desc = "append landed between the two reads" )
+	@Outcome( id = "13, 13, null", expect = ACCEPTABLE_INTERESTING, desc = "append landed before both reads" )
+	@Outcome( id = "13, absent, null", expect = FORBIDDEN, desc = "positional read missed a key the first read already saw" )
+	@Outcome( id = "13, iae, null", expect = FORBIDDEN, desc = "positional read missed a key the first read already saw" )
 	@Outcome( id = "null, null, null", expect = FORBIDDEN, desc = "a null pair leaked out" )
 	@State
 	public static class AppendPublishVsGet {
@@ -83,7 +86,7 @@ public final class KeyValueStress {
 
 	@JCStressTest
 	@Description( "set on a live key bumps the epoch by 2; a reader gets either the old or the new value, never null" )
-	@Outcome( id = "1", expect = ACCEPTABLE, desc = "before the update" )
+	@Outcome( id = "3", expect = ACCEPTABLE, desc = "before the update (of(5) seeds k3 = 3)" )
 	@Outcome( id = "9", expect = ACCEPTABLE, desc = "after the update" )
 	@Outcome( id = "null", expect = FORBIDDEN, desc = "value slot visible while being written" )
 	@State
@@ -179,7 +182,7 @@ public final class KeyValueStress {
 
 	@JCStressTest
 	@Description( "after a delete and a concurrent positional read, the scope still holds exactly 2 keys in order" )
-	@Outcome( id = "1,3", expect = ACCEPTABLE, desc = "compacted order after both actors" )
+	@Outcome( id = "k1,k3", expect = ACCEPTABLE, desc = "compacted order after both actors" )
 	@Outcome( expect = FORBIDDEN, desc = "anything else means a pair leaked or duplicated" )
 	@State
 	public static class DeleteThenKeysArbiter {
@@ -199,6 +202,95 @@ public final class KeyValueStress {
 		@Arbiter
 		public void arbiter( L_Result r ) {
 			r.r1 = String.join( ",", a.keys() );
+		}
+	}
+
+	// ---- compaction against an iterator: the arms the negative control must fail on ----
+
+	@JCStressTest
+	@Description( "keys() must not straddle a compaction shift: either the pre-shift or the post-shift list" )
+	@Outcome( id = "k1,k2,k3", expect = ACCEPTABLE, desc = "scan ran before the shift" )
+	@Outcome( id = "k2,k3", expect = ACCEPTABLE, desc = "scan ran after the shift" )
+	@Outcome( expect = FORBIDDEN, desc = "duplicated, dropped or null key - scan read a half-shifted array" )
+	@State
+	public static class DeleteCompactionVsKeys {
+
+		final KeyValueArr a = of( 3 );
+
+		@Actor
+		public void writer() {
+			a.remove( "k1" );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			r.r1 = String.join( ",", a.keys() );
+		}
+	}
+
+	@JCStressTest
+	@Description( "two positional reads must not straddle a shift: later reads can only see fewer keys" )
+	@Outcome( id = "2, 3", expect = ACCEPTABLE, desc = "all reads ran before the shift" )
+	@Outcome( id = "3, iae", expect = ACCEPTABLE, desc = "all reads ran after the shift" )
+	@Outcome( id = "2, iae", expect = ACCEPTABLE, desc = "shift landed between the two loads of one iteration" )
+	@Outcome( id = "3, 3", expect = FORBIDDEN, desc = "second load saw a slot the first already shifted past" )
+	@Outcome( id = "violation.*", expect = FORBIDDEN, desc = "a duplicated or null positional read inside the loop" )
+	@Outcome( expect = FORBIDDEN, desc = "anything else means a mid-shift slot leaked" )
+	@State
+	public static class DeleteCompactionVsGetAt {
+
+		final KeyValueArr a = of( 3 );
+
+		@Actor
+		public void writer() {
+			a.remove( "k1" );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			int bad = 0;
+			String last = "absent";
+			for ( int i = 0; i < 32; i++ ) {
+				String p2 = String.valueOf( codeAt( a, 2 ) );
+				String p3 = String.valueOf( codeAt( a, 3 ) );
+				if ( p2.equals( "3" ) && p3.equals( "3" ) ) bad++;
+				if ( p2.equals( "null" ) || p3.equals( "null" ) ) bad++;
+				last = p2 + ", " + p3;
+			}
+			r.r1 = bad == 0 ? last : "violation " + bad;
+		}
+	}
+
+	@JCStressTest
+	@Description( "delete then re-append reuses slot 0; get(k2) must never answer with k1's stale value" )
+	@Outcome( id = "B", expect = ACCEPTABLE_INTERESTING, desc = "append visible to the reader" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "reader ran before the append" )
+	@Outcome( id = "stale.*", expect = FORBIDDEN, desc = "k2 paired with k1's value, or a null value slot, inside the loop" )
+	@Outcome( id = "A", expect = FORBIDDEN, desc = "k2's key paired with k1's value - the silent wrong answer" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "value slot visible before it was written" )
+	@State
+	public static class UpdatePairVsGet {
+
+		final KeyValueArr a = new KeyValueArr( 16 );
+
+		{ a.put( "k1", "A" ); a.bind(); }
+
+		@Actor
+		public void writer() {
+			a.remove( "k1" );
+			a.put( "k2", "B" );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			int bad = 0;
+			String last = "absent";
+			for ( int i = 0; i < 32; i++ ) {
+				String seen = String.valueOf( code( a.get( "k2" ) ) );
+				if ( seen.equals( "A" ) || seen.equals( "null" ) ) bad++;
+				last = seen;
+			}
+			r.r1 = bad == 0 ? last : "stale " + bad;
 		}
 	}
 }
