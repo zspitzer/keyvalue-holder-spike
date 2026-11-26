@@ -33,14 +33,19 @@ public class DeleteBench {
 
 	KeyValueArrHashed bound;
 	MapArr wrapped;
+	// Keys are built once per invocation so the measured op pays the scan and compaction, not a fresh hash
+	Key[] keys;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Invocation )
 	public void refill() {
 		bound = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
 		wrapped = new MapArr( size < 16 ? 16 : size * 2, true );
+		keys = new Key[ size ];
 		for ( int i = 1; i <= size; i++ ) {
-			bound.put( "k" + i, i );
-			wrapped.put( "k" + i, i );
+			Key k = new Key( "k" + i );
+			keys[ i - 1 ] = k;
+			bound.put( k, i );
+			wrapped.put( k, i );
 		}
 		bound.bind();
 		wrapped.bind();
@@ -48,15 +53,15 @@ public class DeleteBench {
 
 	@Benchmark
 	public boolean removeBound() {
-		boolean removed = bound.remove( "k" + index );
-		bound.put( "k" + index, index );   // delete-then-re-add, back at the tail
+		boolean removed = bound.remove( keys[ index - 1 ] );
+		bound.put( keys[ index - 1 ], index );   // delete-then-re-add, back at the tail
 		return removed;
 	}
 
 	@Benchmark
 	public boolean removeWrapped() {
-		boolean removed = wrapped.remove( "k" + index );
-		wrapped.put( "k" + index, index );
+		boolean removed = wrapped.remove( keys[ index - 1 ] );
+		wrapped.put( keys[ index - 1 ], index );
 		return removed;
 	}
 }

@@ -35,7 +35,9 @@ public class ReadBench {
 	MapArr regular;
 	MapArr chm;
 
-	String[] lookupKeys;
+	Key[] lookupKeys;
+	// The write key the read-heavy cells punch, built once so construction is never measured
+	static final Key K1 = new Key( "k1" );
 	// plain field, racy increment: it only picks a lookup key, and any race lands on a valid index
 	int cursor;
 
@@ -47,21 +49,22 @@ public class ReadBench {
 		regular = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.REGULAR );
 		chm = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.CHM );
 		for ( int i = 1; i <= size; i++ ) {
-			plain.put( "k" + i, i );
-			bound.put( "k" + i, i );
-			wrapped.put( "k" + i, i );
-			regular.put( "k" + i, i );
-			chm.put( "k" + i, i );
+			Key k = new Key( "k" + i );
+			plain.put( k, i );
+			bound.put( k, i );
+			wrapped.put( k, i );
+			regular.put( k, i );
+			chm.put( k, i );
 		}
 		bound.bind();
 		wrapped.bind();
 		regular.bind();
 		chm.bind();
-		lookupKeys = new String[ size ];
-		for ( int i = 0; i < size; i++ ) lookupKeys[ i ] = "k" + ( i + 1 );
+		lookupKeys = new Key[ size ];
+		for ( int i = 0; i < size; i++ ) lookupKeys[ i ] = new Key( "k" + ( i + 1 ) );
 	}
 
-	private String key() {
+	private Key key() {
 		return lookupKeys[ ( cursor++ & 0x7fffffff ) % size ];
 	}
 
@@ -132,7 +135,7 @@ public class ReadBench {
 	/** Interleaved read and write on one scope, 1:1 — the pessimistic blend, not real traffic. */
 	@Benchmark
 	public Object mixedPlain() {
-		String k = key();
+		Key k = key();
 		Object v = plain.get( k );
 		plain.put( k, 1 );
 		return v;
@@ -140,7 +143,7 @@ public class ReadBench {
 
 	@Benchmark
 	public Object mixedBound() {
-		String k = key();
+		Key k = key();
 		Object v = bound.get( k );
 		bound.put( k, 1 );
 		return v;
@@ -153,7 +156,7 @@ public class ReadBench {
 
 	@Benchmark
 	public Object mixedWrapped() {
-		String k = key();
+		Key k = key();
 		Object v = wrapped.get( k );
 		wrapped.put( k, 1 );
 		return v;
@@ -168,7 +171,7 @@ public class ReadBench {
 	public Object readHeavyPlain() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = plain.get( key() );
-		plain.put( "k1", 1 );
+		plain.put( K1, 1 );
 		return v;
 	}
 
@@ -176,7 +179,7 @@ public class ReadBench {
 	public Object readHeavyBound() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = bound.get( key() );
-		bound.put( "k1", 1 );
+		bound.put( K1, 1 );
 		return v;
 	}
 
@@ -184,7 +187,7 @@ public class ReadBench {
 	public Object readHeavyWrapped() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key() );
-		wrapped.put( "k1", 1 );
+		wrapped.put( K1, 1 );
 		return v;
 	}
 
@@ -192,7 +195,7 @@ public class ReadBench {
 	public Object readHeavyRegular() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = regular.get( key() );
-		regular.put( "k1", 1 );
+		regular.put( K1, 1 );
 		return v;
 	}
 
@@ -200,7 +203,7 @@ public class ReadBench {
 	public Object readHeavyChm() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = chm.get( key() );
-		chm.put( "k1", 1 );
+		chm.put( K1, 1 );
 		return v;
 	}
 
@@ -210,7 +213,7 @@ public class ReadBench {
 	public Object readHeavyBoundContended() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = bound.get( key() );
-		bound.put( "k1", 1 );
+		bound.put( K1, 1 );
 		return v;
 	}
 
@@ -219,7 +222,7 @@ public class ReadBench {
 	public Object readHeavyWrappedContended() {
 		Object v = null;
 		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key() );
-		wrapped.put( "k1", 1 );
+		wrapped.put( K1, 1 );
 		return v;
 	}
 

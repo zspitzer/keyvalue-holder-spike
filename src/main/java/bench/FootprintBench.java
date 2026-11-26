@@ -31,12 +31,12 @@ public class FootprintBench {
 	@Param( { "3", "5", "13", "30", "50" } )
 	int size;
 
-	String[] keys;
+	Key[] keys;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
-		keys = new String[ size ];
-		for ( int i = 0; i < size; i++ ) keys[ i ] = "k" + ( i + 1 );
+		keys = new Key[ size ];
+		for ( int i = 0; i < size; i++ ) keys[ i ] = new Key( "k" + ( i + 1 ) );
 	}
 
 	/** Two arrays sized to the pair count: {@code Object[size*2]} + {@code long[size]}. */

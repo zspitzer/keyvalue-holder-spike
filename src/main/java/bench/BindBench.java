@@ -35,8 +35,9 @@ public class BindBench {
 		holder = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
 		mapArr = new MapArr( size < 16 ? 16 : size * 2, true );
 		for ( int i = 1; i <= size; i++ ) {
-			holder.put( "k" + i, i );
-			mapArr.put( "k" + i, i );
+			Key k = new Key( "k" + i );
+			holder.put( k, i );
+			mapArr.put( k, i );
 		}
 	}
 

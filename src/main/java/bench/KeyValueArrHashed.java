@@ -34,11 +34,11 @@ public final class KeyValueArrHashed {
 	private static final class Holder {
 		final Object[] data;              // pairs at [0, count*2), contiguous
 		final long[] hashes;              // parallel 64-bit hashes at [0, count), contiguous
-		final Map<String, Object> map;    // null until converted
+		final Map<Key, Object> map;     // null until converted
 		volatile int count;
 		volatile int epoch;               // odd = a write is in flight
 
-		Holder( Object[] data, long[] hashes, int count, int epoch, Map<String, Object> map ) {
+		Holder( Object[] data, long[] hashes, int count, int epoch, Map<Key, Object> map ) {
 			this.data = data;
 			this.hashes = hashes;
 			this.count = count;
@@ -88,19 +88,6 @@ public final class KeyValueArrHashed {
 		return h.map != null;
 	}
 
-	/**
-	 * Mixes 32-bit String.hashCode() into a 64-bit hash to stand in for {@code KeyImpl.h64()} in this
-	 * standalone benchmark model. In Lucee 9, replace directly with {@code ((KeyImpl) key).h64()}.
-	 */
-	private static long hash64( String key ) {
-		long h = key.hashCode();
-		h ^= ( h >>> 16 );
-		h *= 0x85ebca6bL;
-		h ^= ( h >>> 13 );
-		h *= 0xc2b2ae35L;
-		h ^= ( h >>> 16 );
-		return h;
-	}
 
 	/** Test hook: force two live slots to share one hash so the collision fall-through is exercised. */
 	void collideHashes( int fromIndex, int toIndex ) {
@@ -127,12 +114,12 @@ public final class KeyValueArrHashed {
 
 	// ---- reads ----
 
-	Object get( String key ) {
+	Object get( Key key ) {
 		if ( h.map != null ) {
 			Holder c = h;
 			return mapRead( c.map, key );
 		}
-		long targetHash = hash64( key );
+		long targetHash = key.h64();
 		if ( !published ) {
 			Holder x = h;
 			int n = x.count;
@@ -213,26 +200,26 @@ public final class KeyValueArrHashed {
 		return positionUnderLock( index );
 	}
 
-	List<String> keys() {
+	List<Key> keys() {
 		if ( h.map != null ) {
 			Holder c = h;
-			return new ArrayList<String>( c.map.keySet() );
+			return new ArrayList<Key>( c.map.keySet() );
 		}
 		if ( !published ) {
 			Holder x = h;
-			List<String> out = new ArrayList<String>( x.count );
-			for ( int i = 0; i < x.count; i++ ) out.add( (String) x.data[i * 2] );
+			List<Key> out = new ArrayList<Key>( x.count );
+			for ( int i = 0; i < x.count; i++ ) out.add( (Key) x.data[i * 2] );
 			return out;
 		}
 		for ( int spin = 0; spin < 64; spin++ ) {
 			Holder x = h;
-			if ( x.map != null ) return new ArrayList<String>( x.map.keySet() );
+			if ( x.map != null ) return new ArrayList<Key>( x.map.keySet() );
 			int e = x.epoch;
 			if ( ( e & 1 ) != 0 ) continue;
 			int n = x.count;
 			Object[] d = x.data;
-			List<String> out = new ArrayList<String>( n );
-			for ( int i = 0; i < n; i++ ) out.add( (String) ELEMENT.getAcquire( d, i * 2 ) );
+			List<Key> out = new ArrayList<Key>( n );
+			for ( int i = 0; i < n; i++ ) out.add( (Key) ELEMENT.getAcquire( d, i * 2 ) );
 			VarHandle.acquireFence();
 			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return out;
 		}
@@ -245,19 +232,19 @@ public final class KeyValueArrHashed {
 		return x.count;
 	}
 
-	private Object mapRead( Map<String, Object> map, String key ) {
+	private Object mapRead( Map<Key, Object> map, Key key ) {
 		return map.containsKey( key ) ? map.get( key ) : NOT_FOUND;
 	}
 
-	private Object positionIn( Map<String, Object> map, int index ) {
+	private Object positionIn( Map<Key, Object> map, int index ) {
 		int i = 0;
-		for ( String k: map.keySet() ) {
+		for ( Key k: map.keySet() ) {
 			if ( ++i == index ) return map.get( k );
 		}
 		throw new IllegalArgumentException( "invalid index [" + index + "]" );
 	}
 
-	private Object readUnderLock( String key, long targetHash ) {
+	private Object readUnderLock( Key key, long targetHash ) {
 		lock();
 		try {
 			Holder x = h;
@@ -286,13 +273,13 @@ public final class KeyValueArrHashed {
 		}
 	}
 
-	private List<String> keysUnderLock() {
+	private List<Key> keysUnderLock() {
 		lock();
 		try {
 			Holder x = h;
-			if ( x.map != null ) return new ArrayList<String>( x.map.keySet() );
-			List<String> out = new ArrayList<String>( x.count );
-			for ( int i = 0; i < x.count; i++ ) out.add( (String) x.data[i * 2] );
+			if ( x.map != null ) return new ArrayList<Key>( x.map.keySet() );
+			List<Key> out = new ArrayList<Key>( x.count );
+			for ( int i = 0; i < x.count; i++ ) out.add( (Key) x.data[i * 2] );
 			return out;
 		}
 		finally {
@@ -302,12 +289,12 @@ public final class KeyValueArrHashed {
 
 	// ---- writes ----
 
-	void put( String key, Object value ) {
+	void put( Key key, Object value ) {
 		if ( h.map != null ) {
 			h.map.put( key, value );
 			return;
 		}
-		long targetHash = hash64( key );
+		long targetHash = key.h64();
 		if ( !published ) {
 			Holder x = h;
 			long[] hs = x.hashes;
@@ -378,11 +365,11 @@ public final class KeyValueArrHashed {
 	}
 
 	/** {@code structDelete} — compacts the live pairs and hashes, and nulls the vacated slots. */
-	boolean remove( String key ) {
+	boolean remove( Key key ) {
 		if ( h.map != null ) {
 			return h.map.remove( key ) != null;
 		}
-		long targetHash = hash64( key );
+		long targetHash = key.h64();
 		if ( !published ) {
 			Holder x = h;
 			long[] hs = x.hashes;
@@ -453,8 +440,8 @@ public final class KeyValueArrHashed {
 			// synchronized LinkedHashMap; ordered=false is the unordered shape, which converts to a concurrent
 			// map (MapFactory.getConcurrentMap / ConcurrentHashMapNullSupportJDK) for lock-free reads and native
 			// null support, not a synchronizedMap wrap
-			Map<String, Object> map = ordered ? new LinkedHashMap<String, Object>() : new java.util.concurrent.ConcurrentHashMap<String, Object>();
-			for ( int i = 0; i < x.count; i++ ) map.put( (String) x.data[i * 2], x.data[i * 2 + 1] );
+			Map<Key, Object> map = ordered ? new LinkedHashMap<Key, Object>() : new java.util.concurrent.ConcurrentHashMap<Key, Object>();
+			for ( int i = 0; i < x.count; i++ ) map.put( (Key) x.data[i * 2], x.data[i * 2 + 1] );
 			h = new Holder( new Object[0], new long[0], 0, 0, ordered ? Collections.synchronizedMap( map ) : map );
 		}
 		finally {

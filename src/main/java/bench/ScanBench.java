@@ -35,8 +35,8 @@ public class ScanBench {
 	MapArr linked;
 	MapArr regular;
 	MapArr chm;
-	String[] hitKeys;
-	String[] missKeys;
+	Key[] hitKeys;
+	Key[] missKeys;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
@@ -46,30 +46,31 @@ public class ScanBench {
 		regular = new MapArr( cap, false, MapArr.Shape.REGULAR );
 		chm = new MapArr( cap, false, MapArr.Shape.CHM );
 		for ( int i = 1; i <= size; i++ ) {
-			phase2.put( "k" + i, i );
-			linked.put( "k" + i, i );
-			regular.put( "k" + i, i );
-			chm.put( "k" + i, i );
+			Key k = new Key( "k" + i );
+			phase2.put( k, i );
+			linked.put( k, i );
+			regular.put( k, i );
+			chm.put( k, i );
 		}
 		phase2.bind();
 		linked.bind();
 		regular.bind();
 		chm.bind();
-		hitKeys = new String[ size ];
-		missKeys = new String[ size ];
+		hitKeys = new Key[ size ];
+		missKeys = new Key[ size ];
 		for ( int i = 0; i < size; i++ ) {
-			hitKeys[ i ] = "k" + ( i + 1 );
-			missKeys[ i ] = "absent-" + i;
+			hitKeys[ i ] = new Key( "k" + ( i + 1 ) );
+			missKeys[ i ] = new Key( "absent-" + i );
 		}
 	}
 
 	private int cursor;
 
-	private String hit() {
+	private Key hit() {
 		return hitKeys[ ( cursor++ & 0x7fffffff ) % size ];
 	}
 
-	private String miss() {
+	private Key miss() {
 		return missKeys[ ( cursor++ & 0x7fffffff ) % size ];
 	}
 

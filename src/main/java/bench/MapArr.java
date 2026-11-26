@@ -36,7 +36,7 @@ public final class MapArr {
 	private Object[] data;
 	private int count;
 	private final Shape shape;
-	private Map<String, Object> map;   // null while array-backed
+	private Map<Key, Object> map;     // null while array-backed
 
 	MapArr( int capacity, boolean arrayBacked ) {
 		this( capacity, arrayBacked, Shape.LINKED );
@@ -49,21 +49,21 @@ public final class MapArr {
 		this.map = arrayBacked ? null : fresh( shape, capacity );
 	}
 
-	private static Map<String, Object> fresh( Shape shape, int capacity ) {
-		if ( shape == Shape.CHM ) return new ConcurrentHashMap<String, Object>( capacity );
-		return shape == Shape.REGULAR ? new HashMap<String, Object>( capacity ) : new LinkedHashMap<String, Object>( capacity );
+	private static Map<Key, Object> fresh( Shape shape, int capacity ) {
+		if ( shape == Shape.CHM ) return new ConcurrentHashMap<Key, Object>( capacity );
+		return shape == Shape.REGULAR ? new HashMap<Key, Object>( capacity ) : new LinkedHashMap<Key, Object>( capacity );
 	}
 
 	/** The bind: migrate every pair into the map, then wrap it. The concurrent map needs no wrapper. */
 	void bind() {
 		if ( map == null ) map = fresh( shape, 16 );
-		for ( int i = 0; i < count; i++ ) map.put( (String) data[i * 2], data[i * 2 + 1] );
+		for ( int i = 0; i < count; i++ ) map.put( (Key) data[i * 2], data[i * 2 + 1] );
 		data = null;
 		count = 0;
 		if ( shape != Shape.CHM ) map = Collections.synchronizedMap( map );
 	}
 
-	Object get( String key ) {
+	Object get( Key key ) {
 		if ( map != null ) return map.containsKey( key ) ? map.get( key ) : NOT_FOUND;
 		for ( int i = 0; i < count; i++ ) {
 			if ( key.equals( data[i * 2] ) ) return data[i * 2 + 1];
@@ -75,7 +75,7 @@ public final class MapArr {
 		if ( index < 1 ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
 		if ( map != null ) {
 			int i = 0;
-			for ( String k: new ArrayList<String>( map.keySet() ) ) {
+			for ( Key k: new ArrayList<Key>( map.keySet() ) ) {
 				if ( ++i == index ) return map.get( k );
 			}
 			throw new IllegalArgumentException( "invalid index [" + index + "]" );
@@ -84,7 +84,7 @@ public final class MapArr {
 		return data[(index - 1) * 2 + 1];
 	}
 
-	void put( String key, Object value ) {
+	void put( Key key, Object value ) {
 		if ( map != null ) {
 			map.put( key, value );
 			return;
@@ -105,7 +105,7 @@ public final class MapArr {
 		count++;
 	}
 
-	boolean remove( String key ) {
+	boolean remove( Key key ) {
 		if ( map != null ) return map.remove( key ) != null;
 		for ( int i = 0; i < count; i++ ) {
 			if ( key.equals( data[i * 2] ) ) {
@@ -123,10 +123,10 @@ public final class MapArr {
 		return false;
 	}
 
-	List<String> keys() {
-		if ( map != null ) return new ArrayList<String>( map.keySet() );
-		List<String> out = new ArrayList<String>( count );
-		for ( int i = 0; i < count; i++ ) out.add( (String) data[i * 2] );
+	List<Key> keys() {
+		if ( map != null ) return new ArrayList<Key>( map.keySet() );
+		List<Key> out = new ArrayList<Key>( count );
+		for ( int i = 0; i < count; i++ ) out.add( (Key) data[i * 2] );
 		return out;
 	}
 

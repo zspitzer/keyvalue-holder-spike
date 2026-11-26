@@ -1,0 +1,89 @@
+package bench;
+
+/**
+ * Stand-in for {@code lucee.runtime.type.KeyImpl}: the hash is computed once at construction and cached, so the
+ * array scan compares a cached {@code long} instead of walking the string, and the map path pays the same
+ * {@code hashCode()} Lucee pays. Everything the sizing cells measure turns on this.
+ */
+public final class Key {
+
+	private static final long[] byteTable = createLookupTable();
+	private static final long HSTART = 0xBB40E64DA205B064L;
+	private static final long HMULT = 7664345821815920749L;
+
+	private final String key;
+	private final String upper;
+	private final long h64;
+
+	public Key( String key ) {
+		this.key = key;
+		this.upper = key.toUpperCase();
+		this.h64 = createHash64( key );
+	}
+
+	private static final long[] createLookupTable() {
+		long[] _byteTable = new long[ 256 ];
+		long h = 0x544B2FBACAAF1684L;
+		for ( int i = 0; i < 256; i++ ) {
+			for ( int j = 0; j < 31; j++ ) {
+				h = ( h >>> 7 ) ^ h;
+				h = ( h << 11 ) ^ h;
+				h = ( h >>> 10 ) ^ h;
+			}
+			_byteTable[ i ] = h;
+		}
+		return _byteTable;
+	}
+
+	static final long createHash64( CharSequence cs ) {
+		long h = HSTART;
+		final long hmult = HMULT;
+		final long[] ht = byteTable;
+		final int len = cs.length();
+		for ( int i = 0; i < len; i++ ) {
+			char ch = cs.charAt( i );
+			h = ( h * hmult ) ^ ht[ ch & 0xff ];
+			h = ( h * hmult ) ^ ht[ ( ch >>> 8 ) & 0xff ];
+		}
+		return h;
+	}
+
+	/** What the holder scan reads instead of recomputing a hash per lookup. */
+	public long h64() {
+		return h64;
+	}
+
+	public String key() {
+		return key;
+	}
+
+	public String upper() {
+		return upper;
+	}
+
+	@Override
+	public boolean equals( Object other ) {
+		if ( this == other ) return true;
+		if ( other instanceof Key ) return h64 == ( (Key) other ).h64;
+		if ( other instanceof String ) return key.equalsIgnoreCase( (String) other );
+		return false;
+	}
+
+	public boolean equalsIgnoreCase( Object other ) {
+		if ( this == other ) return true;
+		if ( other instanceof Key ) return h64 == ( (Key) other ).h64;
+		if ( other instanceof String ) return key.equalsIgnoreCase( (String) other );
+		return false;
+	}
+
+	/** {@code KeyImpl.hashCode()} — the map shapes pay this, the array scan never does. */
+	@Override
+	public int hashCode() {
+		return upper.hashCode();
+	}
+
+	@Override
+	public String toString() {
+		return key;
+	}
+}
