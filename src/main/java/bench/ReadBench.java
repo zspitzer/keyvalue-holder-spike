@@ -32,6 +32,8 @@ public class ReadBench {
 	KeyValueArr plain;
 	KeyValueArr bound;
 	MapArr wrapped;
+	MapArr regular;
+	MapArr chm;
 
 	String[] lookupKeys;
 	// plain field, racy increment: it only picks a lookup key, and any race lands on a valid index
@@ -42,13 +44,19 @@ public class ReadBench {
 		plain = new KeyValueArr( size < 16 ? 16 : size * 2 );
 		bound = new KeyValueArr( size < 16 ? 16 : size * 2 );
 		wrapped = new MapArr( size < 16 ? 16 : size * 2, true );
+		regular = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.REGULAR );
+		chm = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.CHM );
 		for ( int i = 1; i <= size; i++ ) {
 			plain.put( "k" + i, i );
 			bound.put( "k" + i, i );
 			wrapped.put( "k" + i, i );
+			regular.put( "k" + i, i );
+			chm.put( "k" + i, i );
 		}
 		bound.bind();
 		wrapped.bind();
+		regular.bind();
+		chm.bind();
 		lookupKeys = new String[ size ];
 		for ( int i = 0; i < size; i++ ) lookupKeys[ i ] = "k" + ( i + 1 );
 	}
@@ -70,6 +78,18 @@ public class ReadBench {
 	@Benchmark
 	public Object getWrapped() {
 		return wrapped.get( key() );
+	}
+
+	/** The {@code LocalImpl} shape today: synchronized {@code HashMap}. */
+	@Benchmark
+	public Object getRegular() {
+		return regular.get( key() );
+	}
+
+	/** The alternative: {@code ConcurrentHashMapNullSupport}, no wrapper. */
+	@Benchmark
+	public Object getChm() {
+		return chm.get( key() );
 	}
 
 	@Benchmark
@@ -109,9 +129,98 @@ public class ReadBench {
 		bound.put( key(), 1 );
 	}
 
+	/** Interleaved read and write on one scope, 1:1 — the pessimistic blend, not real traffic. */
+	@Benchmark
+	public Object mixedPlain() {
+		String k = key();
+		Object v = plain.get( k );
+		plain.put( k, 1 );
+		return v;
+	}
+
+	@Benchmark
+	public Object mixedBound() {
+		String k = key();
+		Object v = bound.get( k );
+		bound.put( k, 1 );
+		return v;
+	}
+
 	@Benchmark
 	public void putWrapped() {
 		wrapped.put( key(), 1 );
+	}
+
+	@Benchmark
+	public Object mixedWrapped() {
+		String k = key();
+		Object v = wrapped.get( k );
+		wrapped.put( k, 1 );
+		return v;
+	}
+
+	/**
+	 * The shape CFML actually produces: reads fan out over the whole scope, writes land on a narrow set of
+	 * hot keys. One op is eight reads plus one write to a fixed key, so the aggregate should sit near the
+	 * pure read number rather than between read and write.
+	 */
+	@Benchmark
+	public Object readHeavyPlain() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = plain.get( key() );
+		plain.put( "k1", 1 );
+		return v;
+	}
+
+	@Benchmark
+	public Object readHeavyBound() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = bound.get( key() );
+		bound.put( "k1", 1 );
+		return v;
+	}
+
+	@Benchmark
+	public Object readHeavyWrapped() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key() );
+		wrapped.put( "k1", 1 );
+		return v;
+	}
+
+	@Benchmark
+	public Object readHeavyRegular() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = regular.get( key() );
+		regular.put( "k1", 1 );
+		return v;
+	}
+
+	@Benchmark
+	public Object readHeavyChm() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = chm.get( key() );
+		chm.put( "k1", 1 );
+		return v;
+	}
+
+	/** Same blend under 16 threads — the write bumps the epoch, so this is where validation costs show up. */
+	@Threads( 16 )
+	@Benchmark
+	public Object readHeavyBoundContended() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = bound.get( key() );
+		bound.put( "k1", 1 );
+		return v;
+	}
+
+	@Threads( 16 )
+	@Benchmark
+	public Object readHeavyWrappedContended() {
+		Object v = null;
+		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key() );
+		wrapped.put( "k1", 1 );
+		return v;
 	}
 
 	@Threads( 16 )

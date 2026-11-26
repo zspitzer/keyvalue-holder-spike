@@ -2,39 +2,65 @@ package bench;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Today's bind path, modelled: an array-backed scope that migrates into a {@code LinkedHashMap} and gets wrapped
- * in {@code Collections.synchronizedMap} — {@code LocalImpl.convertToHashMap()} (LocalImpl.java:88-97) plus
- * {@code StructImpl.makeSynchronized()} (StructImpl.java:122-138).
+ * Today's bind path, modelled. Three shapes, all reached by the same migrate-then-bind sequence:
  *
- * {@code unbound()} is the pre-bind shape: the array is the storage and the map is a dormant shell
+ * <ul>
+ * <li>{@code LINKED} — {@code Collections.synchronizedMap(new LinkedHashMap(...))}, the {@code ArgumentImpl}
+ * shape: {@code StructImpl.java:111} plus {@code StructImpl.makeSynchronized()} (:122-138).</li>
+ * <li>{@code REGULAR} — {@code Collections.synchronizedMap(new HashMap(...))}, the {@code LocalImpl} shape:
+ * {@code TYPE_REGULAR} gives a plain {@code HashMap} at {@code StructImpl.java:108}, {@code convertToHashMap()}
+ * migrates into it, and {@code makeSynchronized()} wraps it.</li>
+ * <li>{@code CHM} — {@code MapFactory.getConcurrentMap()} ({@code ConcurrentHashMapNullSupportJDK}), which needs
+ * no wrapper. That is the alternative worth comparing, not today's behaviour.</li>
+ * </ul>
+ *
+ * The array-backed shape is the pre-bind one: the array is the storage and the map is a dormant shell
  * (StructImpl.java:108 allocates it at construction and the array path never touches it).
  */
 public final class MapArr {
 
 	static final Object NOT_FOUND = new Object();
 
+	/** Which map the bind migrates into, and whether the result gets wrapped. */
+	enum Shape {
+		LINKED, REGULAR, CHM
+	}
+
 	private Object[] data;
 	private int count;
+	private final Shape shape;
 	private Map<String, Object> map;   // null while array-backed
 
 	MapArr( int capacity, boolean arrayBacked ) {
-		this.data = arrayBacked ? new Object[capacity * 2] : null;
-		this.count = 0;
-		this.map = arrayBacked ? null : new LinkedHashMap<String, Object>( capacity );
+		this( capacity, arrayBacked, Shape.LINKED );
 	}
 
-	/** The bind: migrate every pair into the map, then wrap it. */
+	MapArr( int capacity, boolean arrayBacked, Shape shape ) {
+		this.data = arrayBacked ? new Object[capacity * 2] : null;
+		this.count = 0;
+		this.shape = shape;
+		this.map = arrayBacked ? null : fresh( shape, capacity );
+	}
+
+	private static Map<String, Object> fresh( Shape shape, int capacity ) {
+		if ( shape == Shape.CHM ) return new ConcurrentHashMap<String, Object>( capacity );
+		return shape == Shape.REGULAR ? new HashMap<String, Object>( capacity ) : new LinkedHashMap<String, Object>( capacity );
+	}
+
+	/** The bind: migrate every pair into the map, then wrap it. The concurrent map needs no wrapper. */
 	void bind() {
-		if ( map == null ) map = new LinkedHashMap<String, Object>( 16 );
+		if ( map == null ) map = fresh( shape, 16 );
 		for ( int i = 0; i < count; i++ ) map.put( (String) data[i * 2], data[i * 2 + 1] );
 		data = null;
 		count = 0;
-		map = Collections.synchronizedMap( map );
+		if ( shape != Shape.CHM ) map = Collections.synchronizedMap( map );
 	}
 
 	Object get( String key ) {

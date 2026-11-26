@@ -13,10 +13,12 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * The shipped scan: parallel {@code long[] hashes} + branch-free {@code matchMask} on a bound scope,
- * plus the write cost it pays to buy that scan. The linear {@code equals} scan it replaced is recorded
- * in the spec as the comparison that justified the hash array; its cells are gone so this matrix only
- * runs the design we landed on.
+ * The shipped scan: parallel {@code long[] hashes} + branch-free {@code matchMask} on a bound scope, plus the
+ * write cost it pays to buy that scan. Against all three map shapes a bound scope migrates into today:
+ * {@code LINKED} (synchronized {@code LinkedHashMap}, what {@code arguments} does), {@code REGULAR}
+ * (synchronized {@code HashMap}, what {@code local} does) and {@code CHM} (the concurrent map, the alternative
+ * worth comparing). Where the holder stops beating each one is the conversion threshold.
+ * The linear {@code equals} scan the hash array replaced is recorded in the spec; its cells are gone.
  */
 @BenchmarkMode( org.openjdk.jmh.annotations.Mode.AverageTime )
 @OutputTimeUnit( TimeUnit.NANOSECONDS )
@@ -26,20 +28,33 @@ import org.openjdk.jmh.annotations.Warmup;
 @Fork( 3 )
 public class ScanBench {
 
-	@Param( { "13", "30", "50" } )
+	@Param( { "13", "30", "50", "64", "128", "256" } )
 	int size;
 
 	KeyValueArrHashed phase2;
+	MapArr linked;
+	MapArr regular;
+	MapArr chm;
 	String[] hitKeys;
 	String[] missKeys;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
+		int cap = size < 16 ? 16 : size * 2;
 		phase2 = new KeyValueArrHashed( size * 2 );
+		linked = new MapArr( cap, false, MapArr.Shape.LINKED );
+		regular = new MapArr( cap, false, MapArr.Shape.REGULAR );
+		chm = new MapArr( cap, false, MapArr.Shape.CHM );
 		for ( int i = 1; i <= size; i++ ) {
 			phase2.put( "k" + i, i );
+			linked.put( "k" + i, i );
+			regular.put( "k" + i, i );
+			chm.put( "k" + i, i );
 		}
 		phase2.bind();
+		linked.bind();
+		regular.bind();
+		chm.bind();
 		hitKeys = new String[ size ];
 		missKeys = new String[ size ];
 		for ( int i = 0; i < size; i++ ) {
@@ -68,10 +83,52 @@ public class ScanBench {
 		return phase2.get( miss() );
 	}
 
+	@Benchmark
+	public Object scanHitLinked() {
+		return linked.get( hit() );
+	}
+
+	@Benchmark
+	public Object scanMissLinked() {
+		return linked.get( miss() );
+	}
+
+	/** The {@code LocalImpl} shape today: synchronized {@code HashMap}, no order guarantee. */
+	@Benchmark
+	public Object scanHitRegular() {
+		return regular.get( hit() );
+	}
+
+	@Benchmark
+	public Object scanMissRegular() {
+		return regular.get( miss() );
+	}
+
+	/** The alternative: {@code ConcurrentHashMapNullSupport}, which needs no {@code synchronizedMap} wrapper. */
+	@Benchmark
+	public Object scanHitChm() {
+		return chm.get( hit() );
+	}
+
+	@Benchmark
+	public Object scanMissChm() {
+		return chm.get( miss() );
+	}
+
 	/** The cost the hash array pays per append: one extra hash store, and a hash array copy on growth. */
 	@Benchmark
 	public void putPhase2() {
 		phase2.put( hit(), 1 );
+	}
+
+	@Benchmark
+	public void putLinked() {
+		linked.put( hit(), 1 );
+	}
+
+	@Benchmark
+	public void putChm() {
+		chm.put( hit(), 1 );
 	}
 
 	/** Compaction has to shift the hash slots too. */
@@ -79,6 +136,20 @@ public class ScanBench {
 	public boolean removePhase2() {
 		boolean removed = phase2.remove( hit() );
 		phase2.put( hit(), 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean removeLinked() {
+		boolean removed = linked.remove( hit() );
+		linked.put( hit(), 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean removeChm() {
+		boolean removed = chm.remove( hit() );
+		chm.put( hit(), 1 );
 		return removed;
 	}
 }
