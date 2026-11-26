@@ -27,6 +27,10 @@ public final class KeyValueArrHashed {
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
 
+	/** Growth floor, matching {@code KeyValueHolder.grow}: {@code Math.max( n * 2, 16 ) }. Overridable so the
+	 * sizing cells can test the floor itself ({@code -Dkv.growfloor=8}). */
+	static final int GROW_FLOOR = Integer.getInteger( "kv.growfloor", 16 );
+
 	private static final class Holder {
 		final Object[] data;              // pairs at [0, count*2), contiguous
 		final long[] hashes;              // parallel 64-bit hashes at [0, count), contiguous
@@ -445,12 +449,13 @@ public final class KeyValueArrHashed {
 		try {
 			Holder x = h;
 			if ( x.map != null ) return;
-			// Lucee port: ordered=false is LocalImpl (TYPE_REGULAR), which takes MapFactory.getConcurrentMap()
-			// (ConcurrentHashMapNullSupportJDK) for lock-free reads and native null support, not a synchronizedMap
-			// wrap; ordered=true is ArgumentImpl (TYPE_LINKED_NOT_SYNC), which must keep declaration order
-			Map<String, Object> map = ordered ? new LinkedHashMap<String, Object>() : new java.util.HashMap<String, Object>();
+			// ordered=true is ArgumentImpl (TYPE_LINKED), which must keep declaration order and takes a
+			// synchronized LinkedHashMap; ordered=false is the unordered shape, which converts to a concurrent
+			// map (MapFactory.getConcurrentMap / ConcurrentHashMapNullSupportJDK) for lock-free reads and native
+			// null support, not a synchronizedMap wrap
+			Map<String, Object> map = ordered ? new LinkedHashMap<String, Object>() : new java.util.concurrent.ConcurrentHashMap<String, Object>();
 			for ( int i = 0; i < x.count; i++ ) map.put( (String) x.data[i * 2], x.data[i * 2 + 1] );
-			h = new Holder( new Object[0], new long[0], 0, 0, Collections.synchronizedMap( map ) );
+			h = new Holder( new Object[0], new long[0], 0, 0, ordered ? Collections.synchronizedMap( map ) : map );
 		}
 		finally {
 			unlock();
@@ -466,14 +471,19 @@ public final class KeyValueArrHashed {
 			x.data[i * 2 + 1] = null;
 		}
 		x.count = 0;
+		x.epoch = 0;
 		published = false;
+		owner = null;
+		holds = 0;
+		viaLock = false;
+		lock = null;
 		if ( x.hashes.length < capacity ) {
 			h = new Holder( new Object[capacity * 2], new long[capacity], 0, 0, null );
 		}
 	}
 
 	private void grow( int n ) {
-		int newCap = Math.max( n * 2, h.hashes.length );
+		int newCap = Math.max( n * 2, GROW_FLOOR );
 		Object[] nd = new Object[newCap * 2];
 		long[] nh = new long[newCap];
 		System.arraycopy( h.data, 0, nd, 0, n * 2 );
