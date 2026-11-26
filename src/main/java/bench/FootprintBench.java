@@ -75,11 +75,4 @@ public class FootprintBench {
 		bh.consume( a );
 	}
 
-	/** Unbound array shape, the 99% case: one {@code Object[]} and no map until it escapes. */
-	@Benchmark
-	public void plain( Blackhole bh ) {
-		KeyValueArr a = new KeyValueArr( size < 16 ? 16 : size * 2 );
-		for ( int i = 0; i < size; i++ ) a.put( keys[ i ], 1 );
-		bh.consume( a );
-	}
 }

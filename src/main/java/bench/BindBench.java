@@ -27,12 +27,12 @@ public class BindBench {
 	@Param( { "1", "5", "13", "30", "50" } )
 	int size;
 
-	KeyValueArr holder;
+	KeyValueArrHashed holder;
 	MapArr mapArr;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Invocation )
 	public void refill() {
-		holder = new KeyValueArr( size < 16 ? 16 : size * 2 );
+		holder = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
 		mapArr = new MapArr( size < 16 ? 16 : size * 2, true );
 		for ( int i = 1; i <= size; i++ ) {
 			holder.put( "k" + i, i );

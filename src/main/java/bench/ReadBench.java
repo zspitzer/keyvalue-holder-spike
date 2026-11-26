@@ -29,8 +29,8 @@ public class ReadBench {
 	@Param( { "1", "5", "13", "30", "50" } )
 	int size;
 
-	KeyValueArr plain;
-	KeyValueArr bound;
+	KeyValueArrHashed plain;
+	KeyValueArrHashed bound;
 	MapArr wrapped;
 	MapArr regular;
 	MapArr chm;
@@ -41,8 +41,8 @@ public class ReadBench {
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
-		plain = new KeyValueArr( size < 16 ? 16 : size * 2 );
-		bound = new KeyValueArr( size < 16 ? 16 : size * 2 );
+		plain = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
+		bound = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
 		wrapped = new MapArr( size < 16 ? 16 : size * 2, true );
 		regular = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.REGULAR );
 		chm = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.CHM );

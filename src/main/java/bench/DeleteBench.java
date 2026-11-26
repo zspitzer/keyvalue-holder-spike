@@ -31,12 +31,12 @@ public class DeleteBench {
 	@Param( { "1", "13", "50" } )
 	int index;
 
-	KeyValueArr bound;
+	KeyValueArrHashed bound;
 	MapArr wrapped;
 
 	@Setup( org.openjdk.jmh.annotations.Level.Invocation )
 	public void refill() {
-		bound = new KeyValueArr( size < 16 ? 16 : size * 2 );
+		bound = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
 		wrapped = new MapArr( size < 16 ? 16 : size * 2, true );
 		for ( int i = 1; i <= size; i++ ) {
 			bound.put( "k" + i, i );
