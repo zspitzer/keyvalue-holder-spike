@@ -2,7 +2,7 @@
 
 Model of `KeyValueHolder` — a scope publishing its own `[key, value]` array instead of migrating into a `LinkedHashMap` and wrapping it, so `setBind( true )` becomes a flag flip. Companion to the spec `lucee-projects/runtime/scope-pool/bindable-scopes-without-conversion.md`. Plain Java, no Lucee dependency: this isolates the data structure, the same way `../array-sync-reads` isolated `ArrayImpl` for LDEV-6811.
 
-The model follows **shipped 9.0 `ArrayImpl`**, not the older spike: seqlock read with an epoch re-check after the acquire loads (`ArrayImpl.java:166-177`), `VarHandle.storeStoreFence()` after going odd (`:585-586`), growth publishing a new holder, lazy writer lock (`:120-124`). The post-port fixes — the `fill()` fence and the middle-shift discipline — are what the 2026-10-30 ARM runs caught, so they are carried here from the start.
+The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike: a parallel `long[] hashes` written before the pair store and scanned branch-free, seqlock read with an epoch re-check after the acquire loads (`ArrayImpl.java:166-177`), `VarHandle.storeStoreFence()` after going odd (`:585-586`), growth publishing a new holder (`Math.max( n * 2, 16 )`), lazy writer lock (`:120-124`), and a `Key` that caches its hash instead of recomputing one per lookup. The post-port fixes — the `fill()` fence and the middle-shift discipline — are what the 2026-10-30 ARM runs caught, so they are carried here from the start.
 
 ## Differences from `ArrayImpl`
 
@@ -16,23 +16,27 @@ The model follows **shipped 9.0 `ArrayImpl`**, not the older spike: seqlock read
 
 ## Layout
 
-- `src/main/java/bench/KeyValueArr.java`: the design — holder, epoch, lazy writer lock, compaction delete, positional `getAt`, conversion publishing a new holder, `reset` clearing `published`.
-- `src/main/java/bench/MapArr.java`: today's bind path — migrate into a `LinkedHashMap`, wrap in `Collections.synchronizedMap` (`LocalImpl.java:88-97` + `StructImpl.java:122-138`).
+- `src/main/java/bench/KeyValueArrHashed.java`: the model — holder with `Object[] data` + parallel `long[] hashes`, epoch, lazy writer lock, compaction delete, positional `getAt`, conversion publishing a new holder, `reset` clearing `count`, `epoch`, `published` and the lock fields.
+- `src/main/java/bench/Key.java`: stand-in for `KeyImpl` — `h64` computed once at construction with the same Wang-Stewart hash, `equals` comparing `h64`, `hashCode()` the upper-string hash. Benchmarks preallocate keys outside the measured op, which is what a compiled page does with its static `keys[]` array.
+- `src/main/java/bench/KeyValueArr.java`: the pre-hash model (linear `String.equals` scan, no hash array). Not benched; `Verify.java` runs it in plain and published mode as the equivalence gate.
+- `src/main/java/bench/MapArr.java`: today's bind path in three shapes — `LINKED` (synchronized `LinkedHashMap`, what `arguments` does), `REGULAR` (synchronized `HashMap`, what `local` does) and `CHM` (the concurrent map, no wrapper).
 - `src/main/java/bench/Verify.java`: correctness gate, run first.
-- `BindBench` / `ReadBench` / `DeleteBench`: the cells.
+- `BindBench` / `ReadBench` / `DeleteBench` / `ScanBench` / `FootprintBench` / `SizingBench`: the cells.
 - `jcstress/src/main/java/bench/KeyValueStress.java`: pair publication, in-place update, delete vs positional read, growth, conversion, plus an arbiter on key order.
-
 ## Cells
 
 | Cell | Question |
 | --- | --- |
 | `BindBench.bindFlag` vs `bindConvertAndWrap` | the whole claimed win, in isolation: a flag flip vs migrating pairs + wrapping. Sizes 1 / 5 / 13 / 30 / 50 |
-| `ReadBench.get{Plain,Bound,Wrapped}` | must `plain` stay at parity with today, and does the seqlock beat the monitor? |
-| `ReadBench.getAt{Plain,Bound,Wrapped}` | positional read — today's map path walks `keySet()`, the array path indexes directly |
-| `ReadBench.keys{Plain,Bound,Wrapped}` | `structKeyArray()` / for-in |
-| `ReadBench.putBoundContended`, `getBoundContended` | 16 threads — the lazy-lock inflation case |
+| `ReadBench.get{Plain,Bound,Wrapped,Regular,Chm}` | must the unbound shape stay at parity with today, and does the seqlock beat the monitor? |
+| `ReadBench.getAt{...}` / `keys{...}` | positional read and `structKeyArray()` — the map path walks `keySet()`, the array path indexes directly |
+| `ReadBench.readHeavy{...}Contended`, `getBoundContended` | 16 threads — the lazy-lock inflation case |
+| `ScanBench` hit/miss vs `linked` / `regular` / `chm` | where the holder stops beating each shape a bound scope migrates into. Sizes 13 / 30 / 50 / 64 / 128 / 256 |
+| `SizingBench.getSameInstance` vs `getDistinctInstance` | key provenance: a compiled page hands back the same `Key` instance, a key-cache miss hands back a different one with the same `h64` |
+| `SizingBench.presizeExact` / `presizeFloor16` / `lazyStart` / `constructEmpty` | the initial-capacity question, including the growth copies a lazy start pays. Occupancy 0 / 1 / 3 / 8 / 13 / 15 / 50 |
+| `SizingBench.resetThenFill` vs `freshThenFill` | pool reuse vs a fresh scope |
+| `FootprintBench` holder / linked / regular / chm | bytes per struct, which gates defaulting small structs to `TYPE_KV` |
 | `DeleteBench.removeBound` vs `removeWrapped` | the cost this design *adds*: compaction. Sizes × delete index 1 / 13 / 50 |
-
 Sizes are chosen from the census: Wheels clusters at 13-15 args, Preside goes up to 50. The 30-50 axis is the threshold question — whether a concurrent linear scan costs more than the monitor it removes.
 
 ## Commands
