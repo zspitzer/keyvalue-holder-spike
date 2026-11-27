@@ -19,5 +19,7 @@ if errorlevel 1 ( type "%HERE%..\test-output\jcstress-build.txt" & exit /b 1 )
 "%JAVA_HOME%\bin\java" -version > "%HERE%..\test-output\%TAG%.txt" 2>&1
 "%JAVA_HOME%\bin\java" -jar "%HERE%target\jcstress.jar" -m stress -res "%HERE%..\test-output\%TAG%" !ARGS! >> "%HERE%..\test-output\%TAG%.txt" 2>&1
 set "RC=!errorlevel!"
-echo done. RC=!RC!  test-output\%TAG%.txt
+findstr /m /c:"No matching tests" "%HERE%..\test-output\%TAG%.txt" >nul 2>&1 && ( echo FATAL: jcstress matched no tests. & exit /b 1 )
+findstr /m /c:"Overall" "%HERE%..\test-output\%TAG%.txt" >nul 2>&1 || ( echo FATAL: jcstress reported no results. & exit /b 1 )
 if not "!RC!"=="0" exit /b !RC!
+echo done. RC=!RC!  test-output\%TAG%.txt

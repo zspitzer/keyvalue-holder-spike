@@ -43,8 +43,8 @@ public class ReadBench {
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
-		plain = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
-		bound = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
+		plain = new KeyValueArrHashed( size );
+		bound = new KeyValueArrHashed( size );
 		wrapped = new MapArr( size < 16 ? 16 : size * 2, true );
 		regular = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.REGULAR );
 		chm = new MapArr( size < 16 ? 16 : size * 2, true, MapArr.Shape.CHM );
@@ -97,17 +97,17 @@ public class ReadBench {
 
 	@Benchmark
 	public Object getAtPlain() {
-		return plain.getAt( 1 );
+		return plain.getAt( 0 );
 	}
 
 	@Benchmark
 	public Object getAtBound() {
-		return bound.getAt( 1 );
+		return bound.getAt( 0 );
 	}
 
 	@Benchmark
 	public Object getAtWrapped() {
-		return wrapped.getAt( 1 );
+		return wrapped.getAt( 0 );
 	}
 
 	/** structKeyArray() / for-in over the scope. */

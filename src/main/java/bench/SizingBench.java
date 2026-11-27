@@ -22,11 +22,11 @@ import org.openjdk.jmh.infra.Blackhole;
  * {@code keys[]} array in the generated class), so {@code KeyImpl.equals} short-circuits on identity. A cache
  * miss past {@code lucee.cache.variableKeys} hands back a different instance with the same {@code h64}, which is
  * the floor the identity path cannot help.</li>
- * <li><b>Initial capacity</b> — exact-N, the shipped floor of 16, or a lazy start that grows through
- * {@code KeyValueHolder.grow} and pays the copies.</li>
+ * <li><b>Initial capacity</b> — exact pair count, a flat 16-pair floor, or a lazy start (capacity 0) that
+ * grows through {@code KeyValueHolder.resize} and pays the copies.</li>
  * </ul>
  *
- * The floor under test is {@link KeyValueArrHashed#GROW_FLOOR}, set with {@code -J-Dkv.growfloor=8}.
+ * The lazy growth floor under test is {@link KeyValueArrHashed#LAZY_FLOOR}, set with {@code -J-Dkv.growfloor=16}.
  */
 @BenchmarkMode( org.openjdk.jmh.annotations.Mode.AverageTime )
 @OutputTimeUnit( TimeUnit.NANOSECONDS )
@@ -59,9 +59,10 @@ public class SizingBench {
 			sameKeys[ i ] = new Key( names[ i ] );
 			otherKeys[ i ] = new Key( names[ i ] );
 		}
-		bound = new KeyValueArrHashed( occupancy < 16 ? 16 : occupancy * 2 );
+		bound = new KeyValueArrHashed( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) bound.put( sameKeys[ i ], i + 1 );
 		bound.bind();
+		// A pooled scope comes back at whatever its peak call sized it to, which is the ratchet reset does not undo.
 		pooled = new KeyValueArrHashed( 16 );
 		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
 	}
@@ -82,7 +83,7 @@ public class SizingBench {
 	/** Presized to the pair count the page declares: no growth, no slack. */
 	@Benchmark
 	public void presizeExact( Blackhole bh ) {
-		KeyValueArrHashed a = new KeyValueArrHashed( occupancy * 2 );
+		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
 		bh.consume( a );
 	}
@@ -95,10 +96,10 @@ public class SizingBench {
 		bh.consume( a );
 	}
 
-	/** A lazy start that grows through {@code grow}, so this cell is the growth-copy cost. */
+	/** A lazy start (capacity 0) that grows through {@code resize} from the floor, so this cell is the growth-copy cost. */
 	@Benchmark
 	public void lazyStart( Blackhole bh ) {
-		KeyValueArrHashed a = new KeyValueArrHashed( 4 );
+		KeyValueArrHashed a = new KeyValueArrHashed( 0 );
 		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
 		bh.consume( a );
 	}
@@ -106,15 +107,15 @@ public class SizingBench {
 	/** Construction alone at occupancy 0 — is presizing cheaper than allocating nothing? */
 	@Benchmark
 	public void constructEmpty( Blackhole bh ) {
-		bh.consume( new KeyValueArrHashed( occupancy < 16 ? 16 : occupancy * 2 ) );
+		bh.consume( new KeyValueArrHashed( occupancy ) );
 	}
 
 	// ---- pool reuse versus a fresh scope ----
 
-	/** {@code reset( capacity )} on a warm holder, then refill. The refill is inside the op, so both cells pay it. */
+	/** {@code reset()} on a warm holder, then refill. It clears in place, so no arrays are reallocated. The refill is inside the op, so both cells pay it. */
 	@Benchmark
 	public void resetThenFill( Blackhole bh ) {
-		pooled.reset( 16 );
+		pooled.reset();
 		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
 		bh.consume( pooled );
 	}
@@ -124,5 +125,33 @@ public class SizingBench {
 		KeyValueArrHashed a = new KeyValueArrHashed( 16 );
 		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
 		bh.consume( a );
+	}
+
+	// ---- growth: allocation per resize ----
+
+	/** Fill past capacity on an UNpublished holder. The arrays swap inside the same {@code Holder}, so a growth is two arrays, not a {@code Holder} plus two. */
+	@Benchmark
+	public void growUnpublished( Blackhole bh ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( 4 );
+		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
+		bh.consume( a );
+	}
+
+	/** The same fill on a published holder, which must keep publishing a NEW snapshot per growth. */
+	@Benchmark
+	public void growBound( Blackhole bh ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( 4 );
+		a.bind();
+		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
+		bh.consume( a );
+	}
+
+	/** Borrow from the pool and raise capacity through {@code ensureCapacity}, the path a recycled scope takes on a bigger hint. */
+	@Benchmark
+	public void ensureCapacityOnPooled( Blackhole bh ) {
+		pooled.reset();
+		pooled.ensureCapacity( occupancy );
+		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
+		bh.consume( pooled );
 	}
 }

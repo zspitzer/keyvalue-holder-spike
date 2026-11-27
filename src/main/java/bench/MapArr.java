@@ -1,11 +1,9 @@
 package bench;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -71,17 +69,18 @@ public final class MapArr {
 		return NOT_FOUND;
 	}
 
+	/** 0-based positional into the declaration order, answering NOT_FOUND past the end, as the holder does. */
 	Object getAt( int index ) {
-		if ( index < 1 ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
+		if ( index < 0 ) return NOT_FOUND;
 		if ( map != null ) {
 			int i = 0;
-			for ( Key k: new ArrayList<Key>( map.keySet() ) ) {
-				if ( ++i == index ) return map.get( k );
+			for ( Key k: map.keySet() ) {
+				if ( i++ == index ) return map.get( k );
 			}
-			throw new IllegalArgumentException( "invalid index [" + index + "]" );
+			return NOT_FOUND;
 		}
-		if ( index > count ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
-		return data[(index - 1) * 2 + 1];
+		if ( index >= count ) return NOT_FOUND;
+		return data[index * 2 + 1];
 	}
 
 	void put( Key key, Object value ) {
@@ -123,10 +122,16 @@ public final class MapArr {
 		return false;
 	}
 
-	List<Key> keys() {
-		if ( map != null ) return new ArrayList<Key>( map.keySet() );
-		List<Key> out = new ArrayList<Key>( count );
-		for ( int i = 0; i < count; i++ ) out.add( (Key) data[i * 2] );
+	/** The keys in declaration order, as an array copy. The map path pays the keySet walk; the array path is a copy. */
+	Key[] keys() {
+		if ( map != null ) {
+			Key[] out = new Key[ map.size() ];
+			int i = 0;
+			for ( Key k: map.keySet() ) out[i++] = k;
+			return out;
+		}
+		Key[] out = new Key[ count ];
+		for ( int i = 0; i < count; i++ ) out[i] = (Key) data[i * 2];
 		return out;
 	}
 

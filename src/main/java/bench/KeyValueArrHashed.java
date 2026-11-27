@@ -2,22 +2,35 @@ package bench;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Model of {@code KeyValueHolder} with parallel {@code long[] hashes} and a C2 SuperWord-friendly
- * branch-free {@link #matchMask(long[], int, long)} scan (auto-vectorizing to AVX-512 {@code vpcmpeqq}
- * on Zen 5 / 9950X3D).
+ * Model of {@code KeyValueHolder} (lucee.runtime.type.KeyValueHolder), with parallel {@code long[]} hashes
+ * and a C2 SuperWord-friendly branch-free {@link #matchMask(long[], int, long)} scan (auto-vectorizing to
+ * AVX-512 {@code vpcmpeqq} on Zen 5 / 9950X3D, {@code vpcmpeqq}/{@code cmeq} on ARM).
  *
  * Two modes, mirroring {@code ArrayImpl.sync} (ArrayImpl.java:124):
  * <ul>
  *   <li>{@code !published} — plain array reads and writes, no fence, no lock. Today's fast path.</li>
  *   <li>{@code published} — lock-free validated reads, lazy-locked seqlock writes and deletes.</li>
+ * </ul>
+ * Deletes compact the live pairs instead of tombstoning, because {@code ArgumentImpl.getE(int)} indexes
+ * positions directly and a gap would silently return the wrong argument.
+ *
+ * Deliberate deviations from the shipped holder, so the spike stays plain Java:
+ * <ul>
+ *   <li>{@link Key} stands in for {@code Collection.Key}; the scan compares a cached {@code long}.</li>
+ *   <li>The converted holder answers through its own map here. The shipped holder hands back to
+ *       {@code StructImpl} (a converted read returns null / true) and the struct delegates.</li>
+ *   <li>{@link #NO_VALIDATE} is the jcstress negative control; the shipped holder has no such knob.</li>
+ *   <li>{@code -Dkv.growfloor} overrides the lazy growth floor so the sizing cells can probe it. The
+ *       shipped floor is 8 for a lazily started holder, and the holder's own capacity for a presized one.</li>
  * </ul>
  */
 public final class KeyValueArrHashed {
@@ -27,16 +40,16 @@ public final class KeyValueArrHashed {
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
 
-	/** Growth floor, matching {@code KeyValueHolder.grow}: {@code Math.max( n * 2, 16 ) }. Overridable so the
-	 * sizing cells can test the floor itself ({@code -Dkv.growfloor=8}). */
-	static final int GROW_FLOOR = Integer.getInteger( "kv.growfloor", 16 );
+	/** Lazy growth floor, matching {@code KeyValueHolder.floor}: 8 slots on the first put of an empty holder. */
+	static final int LAZY_FLOOR = Integer.getInteger( "kv.growfloor", 8 );
 
 	private static final class Holder {
-		final Object[] data;              // pairs at [0, count*2), contiguous
-		final long[] hashes;              // parallel 64-bit hashes at [0, count), contiguous
-		final Map<Key, Object> map;     // null until converted
+		// mutable while unpublished: a request-local holder grows into the same snapshot, a published one is replaced
+		Object[] data;              // pairs at [0, count*2), contiguous
+		long[] hashes;              // parallel 64-bit hashes at [0, count), contiguous
+		final Map<Key, Object> map; // null until converted
 		volatile int count;
-		volatile int epoch;               // odd = a write is in flight
+		volatile int epoch;         // even = stable, odd = a write is in flight
 
 		Holder( Object[] data, long[] hashes, int count, int epoch, Map<Key, Object> map ) {
 			this.data = data;
@@ -48,12 +61,16 @@ public final class KeyValueArrHashed {
 	}
 
 	private static final VarHandle COUNT, EPOCH, ELEMENT;
+	private static final VarHandle OWNER, LOCK;
+
 	static {
 		try {
 			MethodHandles.Lookup l = MethodHandles.lookup();
 			COUNT = l.findVarHandle( Holder.class, "count", int.class );
 			EPOCH = l.findVarHandle( Holder.class, "epoch", int.class );
 			ELEMENT = MethodHandles.arrayElementVarHandle( Object[].class );
+			OWNER = l.findVarHandle( KeyValueArrHashed.class, "owner", Thread.class );
+			LOCK = l.findVarHandle( KeyValueArrHashed.class, "lock", ReentrantLock.class );
 		}
 		catch ( Exception e ) {
 			throw new ExceptionInInitializerError( e );
@@ -62,21 +79,33 @@ public final class KeyValueArrHashed {
 
 	private volatile Holder h;
 	private volatile boolean published;
+	// lazy writer lock, lifted from ArrayImpl.java:120-124. The thin CAS claims owner before the lock is
+	// touched, viaLock records the inflation, and OWNER.setRelease runs before lock.unlock() so the
+	// handoff to the next writer is visible.
 	private volatile Thread owner;
 	private volatile int holds;
 	private volatile boolean viaLock;
 	private volatile ReentrantLock lock;
+	// Growth floor: a presized holder doubles from its own capacity, a lazy one gets 8 slots on its first put.
+	private final int floor;
 
 	KeyValueArrHashed() {
-		this( 16 );
+		this( 0 );
 	}
 
 	KeyValueArrHashed( int capacity ) {
+		this.floor = (capacity > 0) ? capacity : LAZY_FLOOR;
 		h = new Holder( new Object[capacity * 2], new long[capacity], 0, 0, null );
+	}
+
+	private KeyValueArrHashed( Object[] data, long[] hashes, int count ) {
+		this.floor = hashes.length;
+		h = new Holder( data, hashes, count, 0, null );
 	}
 
 	/** {@code setBind( true )}. The volatile write is the release that publishes plain stores made before it. */
 	void bind() {
+		VarHandle.releaseFence();
 		published = true;
 	}
 
@@ -88,6 +117,20 @@ public final class KeyValueArrHashed {
 		return h.map != null;
 	}
 
+	int size() {
+		Holder x = h;
+		if ( x.map != null ) return x.map.size();
+		return x.count;
+	}
+
+	/** Slots currently available; sizes the map a conversion builds. */
+	int capacity() {
+		return h.hashes.length;
+	}
+
+	Map<Key, Object> map() {
+		return h.map;
+	}
 
 	/** Test hook: force two live slots to share one hash so the collision fall-through is exercised. */
 	void collideHashes( int fromIndex, int toIndex ) {
@@ -114,14 +157,12 @@ public final class KeyValueArrHashed {
 
 	// ---- reads ----
 
+	/** @return the value for the key, or {@code NOT_FOUND}; a converted holder answers through its map */
 	Object get( Key key ) {
-		if ( h.map != null ) {
-			Holder c = h;
-			return mapRead( c.map, key );
-		}
+		Holder x = h;
+		if ( x.map != null ) return mapRead( x.map, key );
 		long targetHash = key.h64();
 		if ( !published ) {
-			Holder x = h;
 			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
@@ -136,16 +177,23 @@ public final class KeyValueArrHashed {
 			}
 			return NOT_FOUND;
 		}
+		return getBound( x, key, targetHash );
+	}
+
+	/** The published seqlock read: validated scan, retry on a torn epoch, lock as the last resort. */
+	private Object getBound( Holder x, Key key, long targetHash ) {
 		for ( int spin = 0; spin < 64; spin++ ) {
-			Holder x = h;
+			x = h;
 			if ( x.map != null ) return mapRead( x.map, key );
 			int e = x.epoch;
-			if ( ( e & 1 ) != 0 ) continue;
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
+				continue;
+			}
 			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
 			Object found = NOT_FOUND;
-
 			long mask = matchMask( hs, n, targetHash );
 			while ( mask != 0L ) {
 				int idx = Long.numberOfTrailingZeros( mask );
@@ -170,67 +218,199 @@ public final class KeyValueArrHashed {
 		return readUnderLock( key, targetHash );
 	}
 
-	/** {@code ArgumentImpl.getE( int )} — 1-based positional into the declaration order. */
+	/** {@code ArgumentImpl.getE(int)} - 0-based positional into the declaration order. */
 	Object getAt( int index ) {
-		if ( index < 1 ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
-		if ( h.map != null ) {
-			Holder c = h;
-			return positionIn( c.map, index );
-		}
+		Holder x = h;
+		if ( x.map != null ) return positionIn( x.map, index );
+		if ( index < 0 ) return NOT_FOUND;
 		if ( !published ) {
-			Holder x = h;
-			if ( index > x.count ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
-			return x.data[( index - 1 ) * 2 + 1];
+			if ( index >= x.count ) return NOT_FOUND;
+			return x.data[index * 2 + 1];
 		}
 		for ( int spin = 0; spin < 64; spin++ ) {
-			Holder x = h;
+			x = h;
 			if ( x.map != null ) return positionIn( x.map, index );
 			int e = x.epoch;
-			if ( ( e & 1 ) != 0 ) continue;
-			int n = x.count;
-			if ( index > n ) {
-				if ( h == x && x.epoch == e ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
 				continue;
 			}
-			Object[] d = x.data;
-			Object v = ELEMENT.getAcquire( d, ( index - 1 ) * 2 + 1 );
+			int n = x.count;
+			// an out-of-range answer is validated too, so a mid-shift size transient never reads a hole
+			if ( index >= n ) {
+				if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return NOT_FOUND;
+				continue;
+			}
+			Object v = ELEMENT.getAcquire( x.data, index * 2 + 1 );
 			VarHandle.acquireFence();
 			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return v;
 		}
 		return positionUnderLock( index );
 	}
 
-	List<Key> keys() {
-		if ( h.map != null ) {
-			Holder c = h;
-			return new ArrayList<Key>( c.map.keySet() );
-		}
+	/** Validated positional key, for a live iterator step. */
+	Object getAtKey( int index ) {
+		Holder x = h;
+		if ( x.map != null ) return positionKeyIn( x.map, index );
+		if ( index < 0 ) return NOT_FOUND;
 		if ( !published ) {
-			Holder x = h;
-			List<Key> out = new ArrayList<Key>( x.count );
-			for ( int i = 0; i < x.count; i++ ) out.add( (Key) x.data[i * 2] );
+			if ( index >= x.count ) return NOT_FOUND;
+			return x.data[index * 2];
+		}
+		for ( int spin = 0; spin < 64; spin++ ) {
+			x = h;
+			if ( x.map != null ) return positionKeyIn( x.map, index );
+			int e = x.epoch;
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
+				continue;
+			}
+			if ( index >= x.count ) {
+				if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return NOT_FOUND;
+				continue;
+			}
+			Object v = ELEMENT.getAcquire( x.data, index * 2 );
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return v;
+		}
+		return keyUnderLock( index );
+	}
+
+	/**
+	 * One validated read for both slots of {@code index}: fills {@code out} with key and value and returns
+	 * false when the index is past {@code count}. A shifted key never pairs an unshifted value.
+	 */
+	boolean getAtPair( int index, Object[] out ) {
+		Holder x = h;
+		if ( x.map != null ) return pairIn( x.map, index, out );
+		if ( index < 0 ) return false;
+		if ( !published ) {
+			if ( index >= x.count ) return false;
+			out[ 0 ] = x.data[ index * 2 ];
+			out[ 1 ] = x.data[ index * 2 + 1 ];
+			return true;
+		}
+		for ( int spin = 0; spin < 64; spin++ ) {
+			x = h;
+			if ( x.map != null ) return pairIn( x.map, index, out );
+			int e = x.epoch;
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
+				continue;
+			}
+			int n = x.count;
+			if ( index >= n ) {
+				if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return false;
+				continue;
+			}
+			Object[] d = x.data;
+			Object key = ELEMENT.getAcquire( d, index * 2 );
+			Object value = ELEMENT.getAcquire( d, index * 2 + 1 );
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) {
+				out[ 0 ] = key;
+				out[ 1 ] = value;
+				return true;
+			}
+		}
+		return pairUnderLock( index, out );
+	}
+
+	/** @return the keys in declaration order, as an array copy, or null when the holder has converted */
+	Key[] keys() {
+		Holder x = h;
+		if ( x.map != null ) return keysFromMap( x.map );
+		if ( !published ) {
+			int n = x.count;
+			Key[] out = new Key[n];
+			Object[] d = x.data;
+			for ( int i = 0; i < n; i++ ) out[i] = (Key) d[i * 2];
 			return out;
 		}
 		for ( int spin = 0; spin < 64; spin++ ) {
-			Holder x = h;
-			if ( x.map != null ) return new ArrayList<Key>( x.map.keySet() );
+			x = h;
+			if ( x.map != null ) return keysFromMap( x.map );
 			int e = x.epoch;
-			if ( ( e & 1 ) != 0 ) continue;
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
+				continue;
+			}
 			int n = x.count;
 			Object[] d = x.data;
-			List<Key> out = new ArrayList<Key>( n );
-			for ( int i = 0; i < n; i++ ) out.add( (Key) ELEMENT.getAcquire( d, i * 2 ) );
+			Key[] out = new Key[n];
+			for ( int i = 0; i < n; i++ ) out[i] = (Key) ELEMENT.getAcquire( d, i * 2 );
 			VarHandle.acquireFence();
 			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return out;
 		}
 		return keysUnderLock();
 	}
-
-	int size() {
-		Holder x = h;
-		if ( x.map != null ) return x.map.size();
-		return x.count;
+	/**
+	 * The walk a bound scope hands to {@code for-in} / {@code structEach}: one {@code Entry} reused across the
+	 * whole walk and one validated {@code getAtPair} read per step, so the iterator allocates nothing and
+	 * validates once. Mirrors {@code HolderBackend.LiveEntryIterator}.
+	 */
+	Iterator<Map.Entry<Key, Object>> entryIterator() {
+		return new LiveEntryIterator();
 	}
+
+	private final class LiveEntryIterator implements Iterator<Map.Entry<Key, Object>> {
+		private int index;
+		private final Object[] out = new Object[ 2 ];
+		private final Entry entry = new Entry();
+		private boolean peeked;
+
+		@Override
+		public boolean hasNext() {
+			if ( !peeked ) peeked = getAtPair( index, out );
+			return peeked;
+		}
+
+		@Override
+		public Map.Entry<Key, Object> next() {
+			if ( !peeked && !getAtPair( index, out ) ) throw new NoSuchElementException();
+			entry.set( (Key) out[ 0 ], out[ 1 ] );
+			peeked = false;
+			index++;
+			return entry;
+		}
+	}
+
+	/** The reused pair. Held across the walk, so a caller must not keep it past {@code next()}. */
+	private static final class Entry implements Map.Entry<Key, Object> {
+		private Key key;
+		private Object value;
+
+		void set( Key key, Object value ) {
+			this.key = key;
+			this.value = value;
+		}
+
+		@Override
+		public Key getKey() {
+			return key;
+		}
+
+		@Override
+		public Object getValue() {
+			return value;
+		}
+
+		@Override
+		public Object setValue( Object value ) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public boolean equals( Object other ) {
+			return other instanceof Map.Entry && key.equals( ( (Map.Entry<?, ?>) other ).getKey() ) && Objects.equals( value, ( (Map.Entry<?, ?>) other ).getValue() );
+		}
+
+		@Override
+		public int hashCode() {
+			return key.hashCode() ^ Objects.hashCode( value );
+		}
+	}
+
 
 	private Object mapRead( Map<Key, Object> map, Key key ) {
 		return map.containsKey( key ) ? map.get( key ) : NOT_FOUND;
@@ -239,9 +419,36 @@ public final class KeyValueArrHashed {
 	private Object positionIn( Map<Key, Object> map, int index ) {
 		int i = 0;
 		for ( Key k: map.keySet() ) {
-			if ( ++i == index ) return map.get( k );
+			if ( i++ == index ) return map.get( k );
 		}
-		throw new IllegalArgumentException( "invalid index [" + index + "]" );
+		return NOT_FOUND;
+	}
+
+	private Object positionKeyIn( Map<Key, Object> map, int index ) {
+		int i = 0;
+		for ( Key k: map.keySet() ) {
+			if ( i++ == index ) return k;
+		}
+		return NOT_FOUND;
+	}
+
+	private boolean pairIn( Map<Key, Object> map, int index, Object[] out ) {
+		int i = 0;
+		for ( Key k: map.keySet() ) {
+			if ( i++ == index ) {
+				out[ 0 ] = k;
+				out[ 1 ] = map.get( k );
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private Key[] keysFromMap( Map<Key, Object> map ) {
+		Key[] out = new Key[ map.size() ];
+		int i = 0;
+		for ( Key k: map.keySet() ) out[i++] = k;
+		return out;
 	}
 
 	private Object readUnderLock( Key key, long targetHash ) {
@@ -249,9 +456,11 @@ public final class KeyValueArrHashed {
 		try {
 			Holder x = h;
 			if ( x.map != null ) return mapRead( x.map, key );
+			int n = x.count;
 			long[] hs = x.hashes;
-			for ( int i = 0; i < x.count; i++ ) {
-				if ( hs[i] == targetHash && key.equals( x.data[i * 2] ) ) return x.data[i * 2 + 1];
+			Object[] d = x.data;
+			for ( int i = 0; i < n; i++ ) {
+				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) return d[i * 2 + 1];
 			}
 			return NOT_FOUND;
 		}
@@ -265,21 +474,51 @@ public final class KeyValueArrHashed {
 		try {
 			Holder x = h;
 			if ( x.map != null ) return positionIn( x.map, index );
-			if ( index > x.count ) throw new IllegalArgumentException( "invalid index [" + index + "]" );
-			return x.data[( index - 1 ) * 2 + 1];
+			if ( index >= x.count ) return NOT_FOUND;
+			return x.data[index * 2 + 1];
 		}
 		finally {
 			unlock();
 		}
 	}
 
-	private List<Key> keysUnderLock() {
+	private Object keyUnderLock( int index ) {
 		lock();
 		try {
 			Holder x = h;
-			if ( x.map != null ) return new ArrayList<Key>( x.map.keySet() );
-			List<Key> out = new ArrayList<Key>( x.count );
-			for ( int i = 0; i < x.count; i++ ) out.add( (Key) x.data[i * 2] );
+			if ( x.map != null ) return positionKeyIn( x.map, index );
+			if ( index >= x.count ) return NOT_FOUND;
+			return x.data[index * 2];
+		}
+		finally {
+			unlock();
+		}
+	}
+
+	private boolean pairUnderLock( int index, Object[] out ) {
+		lock();
+		try {
+			Holder x = h;
+			if ( x.map != null ) return pairIn( x.map, index, out );
+			if ( index >= x.count ) return false;
+			out[ 0 ] = x.data[ index * 2 ];
+			out[ 1 ] = x.data[ index * 2 + 1 ];
+			return true;
+		}
+		finally {
+			unlock();
+		}
+	}
+
+	private Key[] keysUnderLock() {
+		lock();
+		try {
+			Holder x = h;
+			if ( x.map != null ) return keysFromMap( x.map );
+			int n = x.count;
+			Key[] out = new Key[n];
+			Object[] d = x.data;
+			for ( int i = 0; i < n; i++ ) out[i] = (Key) d[i * 2];
 			return out;
 		}
 		finally {
@@ -289,103 +528,108 @@ public final class KeyValueArrHashed {
 
 	// ---- writes ----
 
-	void put( Key key, Object value ) {
+	/** @return true when the caller must delegate to the map instead, false when the holder handled it */
+	boolean put( Key key, Object value ) {
 		if ( h.map != null ) {
 			h.map.put( key, value );
-			return;
+			return true;
 		}
 		long targetHash = key.h64();
 		if ( !published ) {
 			Holder x = h;
-			long[] hs = x.hashes;
-			Object[] d = x.data;
-			for ( int i = 0; i < x.count; i++ ) {
-				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					d[i * 2 + 1] = value;
-					return;
-				}
-			}
-			if ( x.count >= hs.length ) {
-				grow( x.count );
-				x = h;
-				hs = x.hashes;
-				d = x.data;
-			}
-			hs[x.count] = targetHash;
-			d[x.count * 2] = key;
-			d[x.count * 2 + 1] = value;
-			x.count++;
-			return;
-		}
-		lock();
-		try {
-			Holder x = h;
-			if ( x.map != null ) {
-				x.map.put( key, value );
-				return;
-			}
 			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
 			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					int e = x.epoch;
-					EPOCH.setOpaque( x, e + 1 );
-					// the odd epoch must be visible before any slot store, as StampedLock.tryAcquireWrite (ArrayImpl.java:586)
-					VarHandle.storeStoreFence();
-					ELEMENT.setRelease( d, i * 2 + 1, value );
-					EPOCH.setRelease( x, e + 2 );
-					return;
+					d[i * 2 + 1] = value;
+					return false;
 				}
 			}
-			// an append needs no odd epoch: hs[n] and both data slots are released before count, so a reader
-			// that sees count++ also sees the hash and pair, and the epoch never changes
-			if ( n + 1 <= hs.length ) {
-				hs[n] = targetHash;
-				ELEMENT.setRelease( d, n * 2, key );
-				ELEMENT.setRelease( d, n * 2 + 1, value );
-				COUNT.setRelease( x, n + 1 );
-				return;
+			if ( n >= hs.length ) {
+				grow( n );
+				x = h;
+				hs = x.hashes;
+				d = x.data;
 			}
-			// growth publishes a NEW holder carrying the new pair: one volatile write, no odd-epoch window,
-			// and the old arrays stay frozen for anyone already scanning them
-			int newCap = Math.max( n * 2, hs.length );
-			Object[] nd = new Object[newCap * 2];
-			long[] nh = new long[newCap];
-			System.arraycopy( d, 0, nd, 0, n * 2 );
-			System.arraycopy( hs, 0, nh, 0, n );
-			nh[n] = targetHash;
-			nd[n * 2] = key;
-			nd[n * 2 + 1] = value;
-			h = new Holder( nd, nh, n + 1, 0, null );
+			hs[n] = targetHash;
+			d[n * 2] = key;
+			d[n * 2 + 1] = value;
+			x.count = n + 1;
+			return false;
+		}
+		return putBound( key, value, targetHash );
+	}
+
+	private boolean putBound( Key key, Object value, long targetHash ) {
+		lock();
+		try {
+			return putLocked( key, value, targetHash );
 		}
 		finally {
 			unlock();
 		}
 	}
 
-	/** {@code structDelete} — compacts the live pairs and hashes, and nulls the vacated slots. */
-	boolean remove( Key key ) {
-		if ( h.map != null ) {
-			return h.map.remove( key ) != null;
+	private boolean putLocked( Key key, Object value, long targetHash ) {
+		Holder x = h;
+		if ( x.map != null ) {
+			x.map.put( key, value );
+			return true;
 		}
+		int n = x.count;
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		for ( int i = 0; i < n; i++ ) {
+			if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+				int e = x.epoch;
+				// the odd epoch must be visible before any slot store, as StampedLock.tryAcquireWrite (ArrayImpl.java:586)
+				EPOCH.setOpaque( x, e + 1 );
+				VarHandle.storeStoreFence();
+				ELEMENT.setRelease( d, i * 2 + 1, value );
+				EPOCH.setRelease( x, e + 2 );
+				return false;
+			}
+		}
+		// an append needs no odd epoch: the hash and both slots are released before count, so a reader
+		// that sees count advance also sees the pair, and the epoch never changes
+		if ( n < hs.length ) {
+			hs[n] = targetHash;
+			ELEMENT.setRelease( d, n * 2, key );
+			ELEMENT.setRelease( d, n * 2 + 1, value );
+			COUNT.setRelease( x, n + 1 );
+			return false;
+		}
+		// growth publishes a NEW holder carrying the new pair: one volatile write, no odd-epoch
+		// window, and the old arrays stay frozen for anyone already scanning them
+		growBound( x, n, key, targetHash, value );
+		return false;
+	}
+
+	/** Growth of a bound holder: the new pair carries the appended entry, released before {@code count}. */
+	private void growBound( Holder x, int n, Key key, long targetHash, Object value ) {
+		resize( Math.max( n * 2, floor ), n, 0, null );
+		Holder y = h;
+		long[] hs = y.hashes;
+		Object[] d = y.data;
+		hs[n] = targetHash;
+		ELEMENT.setRelease( d, n * 2, key );
+		ELEMENT.setRelease( d, n * 2 + 1, value );
+		COUNT.setRelease( y, n + 1 );
+	}
+
+	/** @return true when the caller must delegate to the map instead */
+	boolean remove( Key key ) {
+		if ( h.map != null ) return h.map.remove( key ) != null;
 		long targetHash = key.h64();
 		if ( !published ) {
 			Holder x = h;
+			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
-			for ( int i = 0; i < x.count; i++ ) {
+			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					int last = x.count - 1;
-					for ( int j = i; j < last; j++ ) {
-						hs[j] = hs[j + 1];
-						d[j * 2] = d[j * 2 + 2];
-						d[j * 2 + 1] = d[j * 2 + 3];
-					}
-					hs[last] = 0L;
-					d[last * 2] = null;
-					d[last * 2 + 1] = null;
-					x.count = last;
+					compact( x, i, n );
 					return true;
 				}
 			}
@@ -394,25 +638,28 @@ public final class KeyValueArrHashed {
 		lock();
 		try {
 			Holder x = h;
-			if ( x.map != null ) return x.map.remove( key ) != null;
+			if ( x.map != null ) return h.map.remove( key ) != null;
+			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
-			int n = x.count;
 			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
 					int e = x.epoch;
 					// the odd epoch must be visible before the shift, as ArrayImpl.java:585-586
 					EPOCH.setOpaque( x, e + 1 );
 					VarHandle.storeStoreFence();
-					for ( int j = i; j < n - 1; j++ ) {
+					int last = n - 1;
+					for ( int j = i; j < last; j++ ) {
 						hs[j] = hs[j + 1];
 						ELEMENT.setRelease( d, j * 2, d[j * 2 + 2] );
 						ELEMENT.setRelease( d, j * 2 + 1, d[j * 2 + 3] );
 					}
-					hs[n - 1] = 0L;
-					ELEMENT.setRelease( d, ( n - 1 ) * 2, null );
-					ELEMENT.setRelease( d, ( n - 1 ) * 2 + 1, null );
-					COUNT.setRelease( x, n - 1 );
+					// null the vacated slots before publishing the even epoch, or a deleted value is
+					// retained in data[] until a future append overwrites it
+					hs[last] = 0L;
+					ELEMENT.setRelease( d, last * 2, null );
+					ELEMENT.setRelease( d, last * 2 + 1, null );
+					COUNT.setRelease( x, last );
 					EPOCH.setRelease( x, e + 2 );
 					return true;
 				}
@@ -425,32 +672,64 @@ public final class KeyValueArrHashed {
 		}
 	}
 
+	private void compact( Holder x, int index, int n ) {
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		int last = n - 1;
+		for ( int j = index; j < last; j++ ) {
+			hs[j] = hs[j + 1];
+			d[j * 2] = d[j * 2 + 2];
+			d[j * 2 + 1] = d[j * 2 + 3];
+		}
+		hs[last] = 0L;
+		d[last * 2] = null;
+		d[last * 2 + 1] = null;
+		x.count = last;
+	}
+
 	// ---- conversion boundary ----
 
 	/**
 	 * The op that genuinely needs a {@code java.util.Map}: copy the live pairs and publish a NEW holder.
-	 * The old arrays are never cleared, so a reader that already loaded them finishes against a frozen snapshot.
+	 * The old arrays are never cleared, so a reader that already loaded them finishes against a frozen
+	 * snapshot rather than a dead array. The map takes the holder's capacity, floored at 16, because the
+	 * load factor belongs to the map table, not to the pair array.
+	 *
+	 * @return the map the struct delegates to from here on
 	 */
-	void convert( boolean ordered ) {
+	Map<Key, Object> convert( boolean ordered ) {
+		Map<Key, Object> map = ordered ? new LinkedHashMap<Key, Object>( Math.max( capacity(), 16 ) ) : new java.util.concurrent.ConcurrentHashMap<Key, Object>( Math.max( capacity(), 16 ) );
 		lock();
 		try {
 			Holder x = h;
-			if ( x.map != null ) return;
-			// ordered=true is ArgumentImpl (TYPE_LINKED), which must keep declaration order and takes a
-			// synchronized LinkedHashMap; ordered=false is the unordered shape, which converts to a concurrent
-			// map (MapFactory.getConcurrentMap / ConcurrentHashMapNullSupportJDK) for lock-free reads and native
-			// null support, not a synchronizedMap wrap
-			Map<Key, Object> map = ordered ? new LinkedHashMap<Key, Object>() : new java.util.concurrent.ConcurrentHashMap<Key, Object>();
-			for ( int i = 0; i < x.count; i++ ) map.put( (Key) x.data[i * 2], x.data[i * 2 + 1] );
-			h = new Holder( new Object[0], new long[0], 0, 0, ordered ? Collections.synchronizedMap( map ) : map );
+			if ( x.map != null ) return x.map;
+			int n = x.count;
+			Object[] d = x.data;
+			for ( int i = 0; i < n; i++ ) map.put( (Key) d[i * 2], d[i * 2 + 1] );
+			// ordered=true keeps declaration order through a synchronized LinkedHashMap; ordered=false is
+			// the unordered shape, which goes to a concurrent map and needs no wrapper
+			h = new Holder( new Object[0], new long[0], 0, ( x.epoch + 2 ) & ~1, ordered ? Collections.synchronizedMap( map ) : map );
+			return map;
 		}
 		finally {
 			unlock();
 		}
 	}
 
+	/** Shallow copy into a fresh unbound holder: two array copies, insertion order preserved, no rehash. */
+	KeyValueArrHashed copyTo( int capacity ) {
+		Holder x = h;
+		if ( x.map != null ) return null;
+		int n = x.count;
+		Object[] nd = new Object[Math.max( capacity, n ) * 2];
+		long[] nh = new long[Math.max( capacity, n )];
+		System.arraycopy( x.data, 0, nd, 0, n * 2 );
+		System.arraycopy( x.hashes, 0, nh, 0, n );
+		return new KeyValueArrHashed( nd, nh, n );
+	}
+
 	/** Pool release. Only unbound scopes reach the pool, so {@code published} is cleared here too. */
-	void reset( int capacity ) {
+	void reset() {
 		Holder x = h;
 		for ( int i = 0; i < x.count; i++ ) {
 			x.hashes[i] = 0L;
@@ -464,23 +743,42 @@ public final class KeyValueArrHashed {
 		holds = 0;
 		viaLock = false;
 		lock = null;
-		if ( x.hashes.length < capacity ) {
-			h = new Holder( new Object[capacity * 2], new long[capacity], 0, 0, null );
-		}
+	}
+
+	/** Raise the capacity to at least {@code cap}. The only place capacity grows outside a put. */
+	void ensureCapacity( int cap ) {
+		if ( cap <= h.hashes.length ) return;
+		Holder x = h;
+		resize( Math.max( cap, x.hashes.length * 2 ), x.count, x.epoch, x.map );
 	}
 
 	private void grow( int n ) {
-		int newCap = Math.max( n * 2, GROW_FLOOR );
+		resize( Math.max( n * 2, floor ), n, 0, null );
+	}
+
+	/**
+	 * Grow the pair. An unpublished holder swaps the arrays inside the same {@code Holder}, nobody else has
+	 * loaded it; a published one gets a NEW holder so a reader already scanning the old arrays finishes
+	 * against a frozen snapshot.
+	 */
+	private void resize( int newCap, int count, int epoch, Map<Key, Object> map ) {
+		Holder x = h;
 		Object[] nd = new Object[newCap * 2];
 		long[] nh = new long[newCap];
-		System.arraycopy( h.data, 0, nd, 0, n * 2 );
-		System.arraycopy( h.hashes, 0, nh, 0, n );
-		h = new Holder( nd, nh, n, 0, null );
+		System.arraycopy( x.data, 0, nd, 0, count * 2 );
+		System.arraycopy( x.hashes, 0, nh, 0, count );
+		if ( published ) {
+			h = new Holder( nd, nh, count, epoch, map );
+			return;
+		}
+		x.data = nd;
+		x.hashes = nh;
+		x.count = count;
 	}
 
 	// ---- lazy writer lock, lifted from ArrayImpl.java:120-124 / :550-605 ----
 
-	private void lock() {
+	void lock() {
 		if ( !published ) return;
 		Thread t = Thread.currentThread();
 		if ( owner == t ) {
@@ -517,24 +815,12 @@ public final class KeyValueArrHashed {
 		viaLock = true;
 	}
 
-	private void unlock() {
+	void unlock() {
 		if ( !published ) return;
 		if ( --holds > 0 ) return;
 		boolean rl = viaLock;
 		viaLock = false;
 		OWNER.setRelease( this, null );
 		if ( rl ) lock.unlock();
-	}
-
-	private static final VarHandle OWNER, LOCK;
-	static {
-		try {
-			MethodHandles.Lookup l = MethodHandles.lookup();
-			OWNER = l.findVarHandle( KeyValueArrHashed.class, "owner", Thread.class );
-			LOCK = l.findVarHandle( KeyValueArrHashed.class, "lock", ReentrantLock.class );
-		}
-		catch ( Exception e ) {
-			throw new ExceptionInInitializerError( e );
-		}
 	}
 }
