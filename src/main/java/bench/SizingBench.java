@@ -391,7 +391,19 @@ public class SizingBench {
 		return v;
 	}
 
-	/** The same reads against a distinct instance with the same {@code h64} - a key cache that has evicted. */
+	/**
+	 * The same reads against a distinct instance with the same {@code h64} — a key cache that has evicted.
+	 *
+	 * **This measures no difference, and that is a property of the model, not a finding.** Model {@code Key.equals}
+	 * short-circuits on {@code h64 == h64}, so tier 2 costs one {@code long} compare against tier 1's one pointer
+	 * compare. Real {@code KeyImpl} compares {@code ucKey} for that case — a String walk, ~3-5 ns — so the gap it
+	 * exposes is genuinely larger in Lucee. It still does not matter at these sizes: 5 ns of a 740 ns 50-key scan is
+	 * under 1%, and the measured delta is inside the bars with the wrong sign at n=50.
+	 *
+	 * Do not read the flat result as "identity matching is free under cache pressure". It means this model cannot
+	 * price it. The claim that a template restores tier-1 matching is structural (the template holds its own
+	 * instances), and stays structural until it is measured against the real {@code KeyImpl}.
+	 */
 	@Benchmark
 	public Object templateGetDistinctInstance( Blackhole bh ) {
 		KeyValueArrHashed a = tpl;

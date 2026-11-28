@@ -29,6 +29,19 @@ public final class KeyValueStress {
 
 	private KeyValueStress() {}
 
+	//
+	// Keys are hoisted to statics. `new Key( ... )` runs the Wang-Stewart hash loop over the string, and an
+	// @Actor executes millions of times per fork — constructing a key inside one both slows the run down and
+	// pads the window between iterations, which is the opposite of what a race test wants.
+	//
+	static final Key K1 = new Key( "k1" );
+	static final Key K2 = new Key( "k2" );
+	static final Key K3 = new Key( "k3" );
+	static final Key K4 = new Key( "k4" );
+	static final Key K5 = new Key( "k5" );
+	static final Key K6 = new Key( "k6" );
+	static final Key K13 = new Key( "k13" );
+
 	static KeyValueArrHashed of( int n ) {
 		KeyValueArrHashed a = new KeyValueArrHashed( n );
 		for ( int i = 0; i < n; i++ ) {
@@ -79,12 +92,12 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.put( new Key( "k13" ), 13 );
+			a.put( K13, 13 );
 		}
 
 		@Actor
 		public void reader( LLL_Result r ) {
-			r.r1 = code( a.get( new Key( "k13" ) ) );
+			r.r1 = code( a.get( K13 ) );
 			r.r2 = codeAt( a, 12 );
 			r.r3 = null;
 		}
@@ -104,12 +117,12 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.put( new Key( "k3" ), 9 );
+			a.put( K3, 9 );
 		}
 
 		@Actor
 		public void reader( L_Result r ) {
-			r.r1 = code( a.get( new Key( "k3" ) ) );
+			r.r1 = code( a.get( K3 ) );
 		}
 	}
 
@@ -128,7 +141,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.remove( new Key( "k2" ) );
+			a.remove( K2 );
 		}
 
 		@Actor
@@ -154,7 +167,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.remove( new Key( "k2" ) );
+			a.remove( K2 );
 		}
 
 		@Actor
@@ -186,13 +199,13 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.put( new Key( "k5" ), 5 );
-			a.put( new Key( "k6" ), 6 );
+			a.put( K5, 5 );
+			a.put( K6, 6 );
 		}
 
 		@Actor
 		public void reader( L_Result r ) {
-			r.r1 = code( a.get( new Key( "k4" ) ) );
+			r.r1 = code( a.get( K4 ) );
 		}
 	}
 
@@ -216,7 +229,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void reader( L_Result r ) {
-			r.r1 = code( a.get( new Key( "k1" ) ) );
+			r.r1 = code( a.get( K1 ) );
 		}
 	}
 
@@ -240,7 +253,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void reader( L_Result r ) {
-			r.r1 = code( a.get( new Key( "k3" ) ) );
+			r.r1 = code( a.get( K3 ) );
 		}
 	}
 
@@ -257,7 +270,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.remove( new Key( "k2" ) );
+			a.remove( K2 );
 		}
 
 		@Actor
@@ -285,7 +298,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.remove( new Key( "k1" ) );
+			a.remove( K1 );
 		}
 
 		@Actor
@@ -309,7 +322,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.remove( new Key( "k1" ) );
+			a.remove( K1 );
 		}
 
 		@Actor
@@ -339,12 +352,12 @@ public final class KeyValueStress {
 
 		final KeyValueArrHashed a = new KeyValueArrHashed( 16 );
 
-		{ a.put( new Key( "k1" ), "A" ); a.bind(); }
+		{ a.put( K1, "A" ); a.bind(); }
 
 		@Actor
 		public void writer() {
-			a.remove( new Key( "k1" ) );
-			a.put( new Key( "k2" ), "B" );
+			a.remove( K1 );
+			a.put( K2, "B" );
 		}
 
 		@Actor
@@ -352,7 +365,7 @@ public final class KeyValueStress {
 			int bad = 0;
 			String last = "absent";
 			for ( int i = 0; i < 32; i++ ) {
-				String seen = String.valueOf( code( a.get( new Key( "k2" ) ) ) );
+				String seen = String.valueOf( code( a.get( K2 ) ) );
 				if ( seen.equals( "A" ) || seen.equals( "null" ) ) bad++;
 				last = seen;
 			}
@@ -383,11 +396,11 @@ public final class KeyValueStress {
 
 		final KeyValueArrHashed a = new KeyValueArrHashed( 16 );
 
-		{ a.put( new Key( "k1" ), "A" ); }
+		{ a.put( K1, "A" ); }
 
 		@Actor
 		public void appender() {
-			a.putBlind( new Key( "k2" ), "B" );
+			a.putBlind( K2, "B" );
 		}
 
 		@Actor
@@ -397,8 +410,8 @@ public final class KeyValueStress {
 
 		@Actor
 		public void reader( L_Result r ) {
-			Object k2 = code( a.get( new Key( "k2" ) ) );
-			Object k1 = code( a.get( new Key( "k1" ) ) );
+			Object k2 = code( a.get( K2 ) );
+			Object k1 = code( a.get( K1 ) );
 			r.r1 = k2;
 			if ( "null".equals( k1 ) || "null".equals( k2 ) ) r.r1 = "null";
 			else if ( "A".equals( k2 ) ) r.r1 = "A";
@@ -424,7 +437,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void writer() {
-			a.putBlind( new Key( "k1" ), "v1" );
+			a.putBlind( K1, "v1" );
 			a.bind();
 		}
 
@@ -434,7 +447,7 @@ public final class KeyValueStress {
 				r.r1 = "unpublished";
 				return;
 			}
-			Object v = code( a.get( new Key( "k1" ) ) );
+			Object v = code( a.get( K1 ) );
 			if ( "null".equals( v ) ) r.r1 = "null";
 			else if ( "absent".equals( v ) ) r.r1 = "absent";
 			else r.r1 = "sealed";
