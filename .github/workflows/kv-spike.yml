@@ -85,6 +85,7 @@ jobs:
           if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
             echo "::error::a test failed that is not ResetVsGet"
             exit 1
+          fi
           exit 0
 
       # THE NEGATIVE CONTROL. Without it, every green run above is worthless: a suite that cannot observe a torn read
