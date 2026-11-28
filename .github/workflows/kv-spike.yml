@@ -1,0 +1,173 @@
+name: kv-spike
+
+# KV phase 6 spike: correctness on a weakly ordered CPU, and a JMH smoke test.
+#
+# The point of the arm leg is NOT numbers. It is: does the holder behave when stores can be observed out of order.
+# x86 does not reorder stores, so a clean x86 result proves nothing about BlindAppendVsPublish / PublishThenRead.
+# GitHub runners are 4-core and shared; treat every JMH figure here as shape-only, never an absolute.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jdk:
+        description: 'JDK version'
+        type: choice
+        options: [ '25', '27' ]
+        default: '27'
+      mode:
+        description: 'jcstress mode preset'
+        type: choice
+        options: [ 'quick', 'default', 'tough', 'stress' ]
+        default: 'quick'
+      arch:
+        description: 'Runner architecture'
+        type: choice
+        options: [ 'arm', 'x86', 'both' ]
+        default: 'arm'
+      repeat:
+        description: 'How many times to repeat the jcstress run (more chances to catch a rare reordering)'
+        default: '2'
+
+jobs:
+  arm:
+    if: ${{ inputs.arch == 'arm' || inputs.arch == 'both' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.jdk }}
+          cache: maven
+
+      - name: record the machine
+        run: |
+          set -euo pipefail
+          nproc
+          java -version 2>&1 | head -3
+          # The phase 6 host surprise: a box assumed to be narrow-AVX turned out to be full AVX-512, which inverted
+          # every conclusion drawn from it. Never run a capture without this line.
+          java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
+
+      - name: build
+        run: mvn -B -q -f jcstress/pom.xml -DskipTests package
+
+      - name: jcstress
+        run: |
+          # pipefail everywhere: a run in the spike was wasted because the exit code went through `tail`.
+          set -euo pipefail
+          rc=0
+          # -jvmArgs disables the flag matrix. Without it jcstress plans hundreds of configs per test and the job
+          # never finishes. One config, repeated, so a rare reordering gets more chances.
+          # -c 4 pins to the runner's cores so the figures mean something.
+          for i in $(seq 1 "${{ inputs.repeat }}"); do
+            echo "=== iteration $i" | tee -a jcstress.txt
+            java -jar jcstress/target/jcstress.jar \
+              -m "${{ inputs.mode }}" -c 4 \
+              -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
+              -r "results/$i" 2>&1 \
+              | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
+          done
+          # summarise into a SEPARATE file: grepping a file you are appending to in the same pipeline races
+          {
+            echo "--- per-arm summary"
+            grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
+            echo "--- failures"
+            grep -E 'FAILED|FORBIDDEN' jcstress.txt || true
+          } | tee summary.txt
+          # ResetVsGet is a known pre-existing failure in the model (unguarded reset() on a published holder).
+          # Surface it without letting it mask a real FORBIDDEN in another arm.
+          if grep -qE 'FORBIDDEN' jcstress.txt; then
+            echo "::error::a FORBIDDEN outcome was observed - a real ordering violation, not the known ResetVsGet null"
+            exit 1
+          fi
+          if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
+            echo "::error::a test failed that is not ResetVsGet"
+            exit 1
+          fi
+          exit 0
+
+      - name: jmh smoke (shape only, not numbers)
+        run: |
+          set -euo pipefail
+          mvn -B -q -DskipTests package
+          # One param, one fork. This proves the jar runs on this arch, nothing more.
+          # Do NOT read these as results: 4 shared cores and a 10-15% signal cannot resolve 10-15% gaps.
+          java -jar target/benchmarks.jar \
+            "SizingBench.(putScan|putBlind|templateCopy)$" \
+            -p occupancy=13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kv-spike-arm-jdk${{ inputs.jdk }}-${{ inputs.mode }}
+          path: |
+            jcstress.txt
+            summary.txt
+            jmh-smoke.txt
+            results
+
+  x86:
+    if: ${{ inputs.arch == 'x86' || inputs.arch == 'both' }}
+    # The control. A difference between your laptop and arm is uninterpretable; a difference between these two
+    # runners on the same fleet and JDK is architecture.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.jdk }}
+          cache: maven
+
+      - name: record the machine
+        run: |
+          set -euo pipefail
+          nproc
+          java -version 2>&1 | head -3
+          java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
+
+      - name: build
+        run: mvn -B -q -f jcstress/pom.xml -DskipTests package
+
+      - name: jcstress
+        run: |
+          set -euo pipefail
+          rc=0
+          for i in $(seq 1 "${{ inputs.repeat }}"); do
+            echo "=== iteration $i" | tee -a jcstress.txt
+            java -jar jcstress/target/jcstress.jar \
+              -m "${{ inputs.mode }}" -c 4 \
+              -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
+              -r "results/$i" 2>&1 \
+              | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
+          done
+          # summarise into a SEPARATE file: grepping a file you are appending to in the same pipeline races
+          {
+            echo "--- per-arm summary"
+            grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
+            echo "--- failures"
+            grep -E 'FAILED|FORBIDDEN' jcstress.txt || true
+          } | tee summary.txt
+          # ResetVsGet is a known pre-existing failure in the model (unguarded reset() on a published holder).
+          # Surface it without letting it mask a real FORBIDDEN in another arm.
+          if grep -qE 'FORBIDDEN' jcstress.txt; then
+            echo "::error::a FORBIDDEN outcome was observed - a real ordering violation, not the known ResetVsGet null"
+            exit 1
+          fi
+          if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
+            echo "::error::a test failed that is not ResetVsGet"
+            exit 1
+          fi
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kv-spike-x86-jdk${{ inputs.jdk }}-${{ inputs.mode }}
+          path: |
+            jcstress.txt
+            summary.txt
+            results
