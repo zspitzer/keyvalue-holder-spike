@@ -34,8 +34,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ inputs.jdk }}
@@ -152,7 +152,91 @@ jobs:
             "SizingBench.(putScan|putBlind|templateCopy)$" \
             -p occupancy=13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
 
-      - uses: actions/upload-artifact@v4
+      # A human-readable summary on the run page. Saves reading transcripts to answer "which arms ran, and did any of
+      # them break" - the two questions that took several greps and one wrong claim in the phase 6 notes.
+      # Everything here is derived from jcstress.txt / novalidate.txt / jmh-smoke.txt, no new state.
+      - name: step summary
+        if: always()
+        run: |
+          set -uo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          {
+            echo "## kv-spike arm - JDK ${{ inputs.jdk }}, mode \`${{ inputs.mode }}\`"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| cores (nproc) | $(nproc) |"
+            echo "| arch | $(uname -m) |"
+            echo "| java | $(java -version 2>&1 | head -1) |"
+            echo "| vector | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
+            echo
+          } >> "$S"
+
+          # Which arms reached the runner at all. jcstress silently skips anything needing more threads than it has
+          # ("3 actors: No scheduling is possible"), so a suite that ran 12 of 13 looks exactly like a clean 13.
+          {
+            echo "### Arms"
+            echo
+            if grep -q 'would not run' jcstress.txt 2>/dev/null; then
+              echo "> **dropped for thread count:** $(grep -B2 'would not run' jcstress.txt | grep -oE '^ *[0-9]+ actors' | tr -d ' ' | tr '\n' ' ')"
+              echo ">"
+              echo "> jcstress prints this before the run. Any arm it names did **not** execute, so a green run here means"
+              echo "> nothing about those arms."
+              echo
+            fi
+            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' jcstress.txt 2>/dev/null | sed -E 's/.*\.//' | sort -u)
+            echo "| arm | verdict |"
+            echo "| --- | --- |"
+            if [ -n "$ran" ]; then
+              for a in $ran; do
+                if grep -qE "\[FAILED\] bench\.KeyValueStress\.$a\b" jcstress.txt; then
+                  note="FAILED"
+                  grep -qi "Observed forbidden state.*$a\b" jcstress.txt && note="FAILED (forbidden)"
+                  case "$a" in ResetVsGet) note="FAILED *(known: unguarded reset())*" ;; esac
+                  echo "| \`$a\` | **$note** |"
+                else
+                  echo "| \`$a\` | OK |"
+                fi
+              done
+            else
+              echo "| (none parsed) | see jcstress.txt |"
+            fi
+            echo
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' jcstress.txt 2>/dev/null | grep -v ResetVsGet | wc -l)**"
+            echo
+          } >> "$S"
+
+          # The negative control is the assertion that the suite can see a torn read at all. State it plainly.
+          {
+            echo "### Negative control"
+            echo
+            hits=$(grep -i 'Observed forbidden state' novalidate.txt 2>/dev/null | wc -l)
+            if [ "$hits" -gt 0 ]; then
+              echo "Fired - **$hits** forbidden observations with \`-Dkv.novalidate=true\`:"
+              echo
+              grep -i 'Observed forbidden state' novalidate.txt | sed -E 's/ \[-XX.*//' | sort | uniq -c | sed -E 's/^ +([0-9]+) /- **\1x** /'
+            else
+              echo "**Did not fire** - with epoch validation disabled nothing was flagged, so the arms above cannot"
+              echo "observe a torn read and their green result proves nothing."
+            fi
+            echo
+          } >> "$S"
+
+          # JMH smoke: shape only. Label it so nobody quotes it.
+          {
+            echo "### JMH smoke (shape only, not numbers)"
+            echo
+            echo "${{ inputs.arch }} runner, $(nproc) shared cores, ±20% bars, 300 ms windows. Ordering only."
+            echo
+            echo "| cell | ns/op |"
+            echo "| --- | ---: |"
+            awk '/^# Benchmark: /{split($3,p,"."); b=p[length(p)]} /^Result "/{getline; print "| `" b "` | " $1 " |"}' jmh-smoke.txt 2>/dev/null || echo "| (no result) | |"
+            echo
+          } >> "$S"
+
+          echo "wrote $S"
+
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: kv-spike-arm-jdk${{ inputs.jdk }}-${{ inputs.mode }}
@@ -163,7 +247,6 @@ jobs:
             novalidate.txt
             novalidate-summary.txt
             results
-
   x86:
     if: ${{ inputs.arch == 'x86' || inputs.arch == 'both' }}
     # The control. A difference between your laptop and arm is uninterpretable; a difference between these two
@@ -171,8 +254,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ inputs.jdk }}
@@ -226,7 +309,7 @@ jobs:
           fi
           exit 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: kv-spike-x86-jdk${{ inputs.jdk }}-${{ inputs.mode }}
