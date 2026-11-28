@@ -76,14 +76,20 @@ jobs:
             echo "--- per-arm summary"
             grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
             echo "--- failures"
-            grep -E 'FAILED|FORBIDDEN' jcstress.txt || true
+            grep -Ei 'FAILED|Observed forbidden state' jcstress.txt || true
           } | tee summary.txt
           # ResetVsGet is a known pre-existing failure in the model (unguarded reset() on a published holder).
           # Surface it without letting it mask a real FORBIDDEN in another arm.
-          if grep -qE 'FORBIDDEN' jcstress.txt; then
-            echo "::error::a FORBIDDEN outcome was observed - a real ordering violation, not the known ResetVsGet null"
+          # Match 'Observed forbidden state' (the failure summary line), NOT the word 'Forbidden'. That word is
+          # also an outcome-table COLUMN header and appears in every arm's results block whether it fired or not,
+          # so grepping it reports a violation on a clean run.
+          if grep -i 'Observed forbidden state' jcstress.txt | grep -qv 'ResetVsGet'; then
+            echo "::error::a forbidden outcome was observed on an arm other than ResetVsGet"
             exit 1
           fi
+          # ResetVsGet's forbidden null is the known pre-existing failure; surface it, do not fail on it.
+          grep -i 'Observed forbidden state' jcstress.txt | grep -q 'ResetVsGet' &&             echo "note: ResetVsGet reported its known forbidden null (pre-existing, not phase 6)"
+
           if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
             echo "::error::a test failed that is not ResetVsGet"
             exit 1
@@ -117,7 +123,8 @@ jobs:
             -r results/novalidate 2>&1 \
             | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a novalidate.txt || rc=$?
           # Grep the transcript, not the exit code. jcstress can exit 0 with a FORBIDDEN outcome recorded.
-          if ! grep -qE 'FORBIDDEN' novalidate.txt; then
+          # jcstress says "Observed forbidden state: ..." - case-insensitive, or this never matches.
+          if ! grep -qi 'Observed forbidden state' novalidate.txt; then
             echo "::error::negative control did not fire. With epoch validation disabled, UpdateVsGet /"
             echo "::error::DeleteShiftVsPositional / IteratorPairVsDelete still reported no FORBIDDEN. Either the"
             echo "::error::arms cannot observe a torn read on this host, or -Dkv.novalidate is not reaching the fork."
@@ -126,7 +133,7 @@ jobs:
           fi
           # The hit must be on an EPOCH arm, not on the publication arms. A FORBIDDEN on BlindAppendVsPublish
           # alone would mean the two mechanisms got conflated and the control proves nothing.
-          if ! grep -E 'FORBIDDEN' novalidate.txt | grep -qE 'UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete'; then
+          if ! grep -i 'Observed forbidden state' novalidate.txt | grep -qE 'UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete'; then
             echo "::error::a FORBIDDEN outcome appeared, but not on an epoch arm - the control did not exercise"
             echo "::error::the epoch re-validation path, so it does not prove the knob works"
             exit 1
@@ -197,14 +204,20 @@ jobs:
             echo "--- per-arm summary"
             grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
             echo "--- failures"
-            grep -E 'FAILED|FORBIDDEN' jcstress.txt || true
+            grep -Ei 'FAILED|Observed forbidden state' jcstress.txt || true
           } | tee summary.txt
           # ResetVsGet is a known pre-existing failure in the model (unguarded reset() on a published holder).
           # Surface it without letting it mask a real FORBIDDEN in another arm.
-          if grep -qE 'FORBIDDEN' jcstress.txt; then
-            echo "::error::a FORBIDDEN outcome was observed - a real ordering violation, not the known ResetVsGet null"
+          # Match 'Observed forbidden state' (the failure summary line), NOT the word 'Forbidden'. That word is
+          # also an outcome-table COLUMN header and appears in every arm's results block whether it fired or not,
+          # so grepping it reports a violation on a clean run.
+          if grep -i 'Observed forbidden state' jcstress.txt | grep -qv 'ResetVsGet'; then
+            echo "::error::a forbidden outcome was observed on an arm other than ResetVsGet"
             exit 1
           fi
+          # ResetVsGet's forbidden null is the known pre-existing failure; surface it, do not fail on it.
+          grep -i 'Observed forbidden state' jcstress.txt | grep -q 'ResetVsGet' &&             echo "note: ResetVsGet reported its known forbidden null (pre-existing, not phase 6)"
+
           if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
             echo "::error::a test failed that is not ResetVsGet"
             exit 1
