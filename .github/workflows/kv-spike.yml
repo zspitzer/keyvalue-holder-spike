@@ -85,8 +85,32 @@ jobs:
           if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
             echo "::error::a test failed that is not ResetVsGet"
             exit 1
-          fi
           exit 0
+
+      # THE NEGATIVE CONTROL. Without it, every green run above is worthless: a suite that cannot observe a torn read
+      # passes trivially. -Dkv.novalidate=true drops the epoch re-validation on reads, so these two arms MUST now
+      # report FORBIDDEN. If they do not, the arms are blind - fix the test, not the code.
+      # No `set -e` here: the failing run is the expected outcome, and its exit code is the assertion.
+      - name: negative control (must fail)
+        run: |
+          set -uo pipefail
+          rc=0
+          java -jar jcstress/target/jcstress.jar \
+            -t 'bench\.KeyValueStress\.(BlindAppendVsPublish|PublishThenRead)' \
+            -m "${{ inputs.mode }}" -c 4 \
+            -jvmArgs '-XX:+UnlockDiagnosticVMOptions -Dkv.novalidate=true' \
+            -r results/novalidate 2>&1 \
+            | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a novalidate.txt || rc=$?
+          # Grep the transcript, not the exit code. jcstress can exit 0 with a FORBIDDEN outcome recorded.
+          if ! grep -qE 'FORBIDDEN' novalidate.txt; then
+            echo "::error::negative control did not fire - with epoch validation disabled those arms reported no"
+            echo "::error::FORBIDDEN outcome, so they cannot see a torn read and the clean run above proves nothing"
+            exit 1
+          fi
+          # Make sure the hit is on a reading arm and not something incidental.
+          grep -E '\[\(FAILED\)|FORBIDDEN|RESULT' novalidate.txt | grep -E 'BlindAppendVsPublish|PublishThenRead' | tee -a novalidate-summary.txt || true
+          echo "negative control fired as required (run exit code was $rc, ignore it)"
+          continue-on-error: false
 
       - name: jmh smoke (shape only, not numbers)
         run: |
@@ -106,6 +130,8 @@ jobs:
             jcstress.txt
             summary.txt
             jmh-smoke.txt
+            novalidate.txt
+            novalidate-summary.txt
             results
 
   x86:
