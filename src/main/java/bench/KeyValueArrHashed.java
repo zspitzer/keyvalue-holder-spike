@@ -107,6 +107,8 @@ public final class KeyValueArrHashed {
 	void bind() {
 		VarHandle.releaseFence();
 		published = true;
+		// publication means the holder escapes: a blind append is single-owner only
+		putBlind = false;
 	}
 
 	boolean isBound() {
@@ -561,6 +563,63 @@ public final class KeyValueArrHashed {
 		return putBound( key, value, targetHash );
 	}
 
+	/**
+	 * Phase 6 blind append: the unpublished append from {@link #put} with the duplicate scan removed. Valid only
+	 * when the target is empty or the caller can prove the keys are distinct, which is a call-site property —
+	 * nothing here can check it. Every unexpected state takes the correct slow path instead of corrupting.
+	 * 
+	 * @return true when the caller must delegate to the map instead
+	 */
+	boolean putBlind( Key key, Object value ) {
+		if ( h.map != null ) {
+			h.map.put( key, value );
+			return true;
+		}
+		if ( published ) return putBound( key, value, key.h64() );
+		Holder x = h;
+		int n = x.count;
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		if ( n >= hs.length ) {
+			grow( n );
+			x = h;
+			hs = x.hashes;
+			d = x.data;
+		}
+		// the hash is still stored: the scan on the next lookup needs it, so only the compare loop goes
+		hs[n] = key.h64();
+		d[n * 2] = key;
+		d[n * 2 + 1] = value;
+		x.count = n + 1;
+		return false;
+	}
+
+	// ---- the setPutBlind toggle, as phase 6 item 5 would ship it ----
+	//
+	// putBlind is a call-site property, so the flag is a performance hint and every transition out of the blind
+	// state clears it: a put consumed the window, growth moved the capacity, a delete changed the slot layout, a
+	// reset handed the holder to someone else, and a bind means it escapes. A mis-set flag corrupts size() and
+	// getAt() silently, which is why this must never become a public switch.
+
+	private boolean putBlind;
+
+	void setPutBlind( boolean putBlind ) {
+		this.putBlind = putBlind;
+	}
+
+	boolean isPutBlind() {
+		return putBlind;
+	}
+
+	/** The {@code setEL} shape with the toggle in front of it. The flag is one-shot: the first real write closes the window. */
+	boolean setEL( Key key, Object value ) {
+		if ( putBlind ) {
+			putBlind = false;
+			return putBlind( key, value );
+		}
+		return put( key, value );
+	}
+
 	private boolean putBound( Key key, Object value, long targetHash ) {
 		lock();
 		try {
@@ -620,6 +679,8 @@ public final class KeyValueArrHashed {
 
 	/** @return true when the caller must delegate to the map instead */
 	boolean remove( Key key ) {
+		// a delete changes the slot layout the blind window was opened against
+		putBlind = false;
 		if ( h.map != null ) return h.map.remove( key ) != null;
 		long targetHash = key.h64();
 		if ( !published ) {
@@ -728,8 +789,37 @@ public final class KeyValueArrHashed {
 		return new KeyValueArrHashed( nd, nh, n );
 	}
 
+	/**
+	 * Phase 6 item 5: the template. Keys and hashes only, values null, built once per call site and shared, which is
+	 * why it is never reset or published and why its count is fixed at construction.
+	 */
+	Object[] templateData() {
+		return h.data.clone();
+	}
+
+	long[] templateHashes() {
+		return h.hashes.clone();
+	}
+
+	/**
+	 * A template copied into a fresh holder, then filled with values. The keys and hashes arrive by arraycopy — the
+	 * half a template buys — so only the value slots are written afterwards.
+	 */
+	void fromTemplate( Object[] data, long[] hashes ) {
+		System.arraycopy( data, 0, h.data, 0, data.length );
+		System.arraycopy( hashes, 0, h.hashes, 0, hashes.length );
+		h.count = hashes.length;
+	}
+
+	/** Write the value of an already-present key by slot index, which a template fill can do without a lookup. */
+	void setValueAt( int index, Object value ) {
+		h.data[index * 2 + 1] = value;
+	}
+
 	/** Pool release. Only unbound scopes reach the pool, so {@code published} is cleared here too. */
 	void reset() {
+		// a recycled holder is not the one the caller proved anything about
+		putBlind = false;
 		Holder x = h;
 		for ( int i = 0; i < x.count; i++ ) {
 			x.hashes[i] = 0L;
@@ -750,9 +840,13 @@ public final class KeyValueArrHashed {
 		if ( cap <= h.hashes.length ) return;
 		Holder x = h;
 		resize( Math.max( cap, x.hashes.length * 2 ), x.count, x.epoch, x.map );
+		// capacity moved, so the caller's sizing proof no longer describes this holder
+		putBlind = false;
 	}
 
 	private void grow( int n ) {
+		// growth inside a blind window is not a state any call site proves, so the window closes first
+		putBlind = false;
 		resize( Math.max( n * 2, floor ), n, 0, null );
 	}
 
