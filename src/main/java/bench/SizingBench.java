@@ -41,7 +41,6 @@ public class SizingBench {
 	int occupancy;
 
 	KeyValueArrHashed bound;
-	KeyValueArrHashed pre;
 	KeyValueArrHashed pooled;
 	// The instance the scope stored, and a different instance carrying the same h64
 	Key[] sameKeys;
@@ -52,8 +51,35 @@ public class SizingBench {
 	long[] templateHashes;
 	LinkedHashMap<Key, Object> linkedTemplate;
 
-	int cursor;
+	/**
+	 * Per-thread scratch, so a mutated holder is never shared across fork threads.
+	 * <p>
+	 * One instance per thread also makes cross-thread visibility a non-question: every field is confined to the thread
+	 * that writes it, so the cell measures the holder and not a cache line bouncing between cores.
+	 */
+	@State( org.openjdk.jmh.annotations.Scope.Thread )
+	public static class Scratch {
 
+		KeyValueArrHashed pre;
+		KeyValueArrHashed pooledNoToggle;
+		KeyValueArrHashed pooledToggled;
+
+		int cursor;
+
+		/**
+		 * Built once per thread, from the parent's key arrays. {@code pre} is presized to this param so its {@code reset}
+		 * never grows it, which is what makes {@code putBlindOnly - resetOnly} a per-op delta rather than a resize.
+		 */
+		@Setup( org.openjdk.jmh.annotations.Level.Trial )
+		public void setup( SizingBench b ) {
+			pre = new KeyValueArrHashed( Math.max( b.occupancy, 1 ) );
+			pre.putBlind( b.sameKeys[ 0 ], 0 );
+			pooledNoToggle = b.newHolder( 16 );
+			pooledToggled = b.newHolder( 16 );
+		}
+	}
+
+	/** The outer trial state: keys, the bound source, and the template. Runs before any {@link Scratch#setup} because JMH builds a dependent state's parent first. */
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
 		int lookups = Math.max( occupancy, 1 );
@@ -68,13 +94,9 @@ public class SizingBench {
 		bound = new KeyValueArrHashed( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) bound.put( sameKeys[ i ], i + 1 );
 		bound.bind();
-		// A pooled scope comes back at whatever its peak call sized it to, which is the ratchet reset does not undo.
-		// One holder reused by the *Only cells, presized to this param so reset() never grows it.
-		pre = new KeyValueArrHashed( Math.max( occupancy, 1 ) );
-		pre.putBlind( sameKeys[ 0 ], 0 );
-		pooled = new KeyValueArrHashed( 16 );
-		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
-
+		// Scratch holders are set up in {@link Scratch#setup}, once per thread, so the cells that mutate one never
+		// share it across a fork's threads. `pooled` is mutated by neither of the cells that now own a copy of it.
+		pooled = newHolder( 16 );
 		// A template is keys and hashes only, with a LinkedHashMap twin so the pair says whether the win is the
 		// holder's or the template idea's.
 		KeyValueArrHashed t = new KeyValueArrHashed( occupancy );
@@ -85,15 +107,28 @@ public class SizingBench {
 		for ( int i = 0; i < occupancy; i++ ) linkedTemplate.put( sameKeys[ i ], null );
 	}
 
+	private KeyValueArrHashed newHolder( int capacity ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( capacity );
+		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
+		return a;
+	}
+
+	// ---- key provenance ----
+	//
+	// The cursor lives on Scratch, not on this class: a field on a Scope(Benchmark) instance is read through JMH's
+	// synchronized wrapper and every increment pays a monitor enter/exit, which is 10x the get it was meant to
+	// shuffle. That was the flat ~13 ns floor on both get cells, not the scan.
+
+	/** A compiled page hands the same {@code Key} instance back every access, so {@code KeyImpl.equals} short-circuits on identity. */
 	@Benchmark
-	public Object getSameInstance() {
-		return bound.get( sameKeys[ ( cursor++ & 0x7fffffff ) % sameKeys.length ] );
+	public Object getSameInstance( Scratch s ) {
+		return bound.get( sameKeys[ ( s.cursor++ & 0x7fffffff ) % sameKeys.length ] );
 	}
 
 	/** The floor: a distinct {@code Key} for the same string, which is what a key-cache miss produces. */
 	@Benchmark
-	public Object getDistinctInstance() {
-		return bound.get( otherKeys[ ( cursor++ & 0x7fffffff ) % otherKeys.length ] );
+	public Object getDistinctInstance( Scratch s ) {
+		return bound.get( otherKeys[ ( s.cursor++ & 0x7fffffff ) % otherKeys.length ] );
 	}
 
 	// ---- initial capacity ----
@@ -194,9 +229,18 @@ public class SizingBench {
 		bh.consume( a );
 	}
 
-	/** A pooled holder that still has the flag set after its pop, which is the state {@code ScopeFactory} has to manufacture. Re-armed per put for the same reason as above. */
+	// ---- the toggle: the one place a cell may deliberately touch a holder it did not allocate ----
+	//
+	// These two used to share one `pooled` field on the Benchmark-scoped instance, so every reset / ensureCapacity /
+	// put was a store into memory another fork thread was reading, and the drift between them (~2%) was smaller than
+	// that contention. Each now owns its own holder from {@link Scratch#setup}, so the only difference between the
+	// pair is the flag and the branch it costs. **The ~0.18 ns/put figure both the spec and the README quote came
+	// from the shared-field pair and has to be treated as unmeasured until this pair is re-run.**
+
+	/** The toggle as {@code setPutBlind( true )} would actually be used: re-armed per put so every append is blind. */
 	@Benchmark
-	public void putBlindOnPooled( Blackhole bh ) {
+	public void putBlindOnPooled( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pooled = s.pooledToggled;
 		pooled.reset();
 		pooled.ensureCapacity( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) {
@@ -206,9 +250,10 @@ public class SizingBench {
 		bh.consume( pooled );
 	}
 
-	/** The fill with no toggle and no construction: {@code reset} then n blind appends onto the pooled holder. */
+	/** The same shape with no flag and no branch: the delta against {@link #putBlindOnPooled} is the toggle's whole cost. */
 	@Benchmark
-	public void putBlindPooledNoToggle( Blackhole bh ) {
+	public void putBlindPooledNoToggle( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pooled = s.pooledNoToggle;
 		pooled.reset();
 		pooled.ensureCapacity( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) pooled.putBlind( sameKeys[ i ], i + 1 );
@@ -226,7 +271,6 @@ public class SizingBench {
 		for ( int i = 0; i < occupancy; i++ ) a.setValueAt( i, i + 1 );
 		bh.consume( a );
 	}
-
 	// ---- per-put isolation: is the fill loop's ~8 ns/put the put, or the harness? ----
 	//
 	// The first cut of these cells kept ONE holder in a Benchmark-scoped field, mutated it per op and returned it.
@@ -239,15 +283,16 @@ public class SizingBench {
 
 	/** The floor: {@code reset} on a one-entry holder plus the state access, with nothing else. */
 	@Benchmark
-	@BenchmarkMode( org.openjdk.jmh.annotations.Mode.AverageTime )
-	public void resetOnly( Blackhole bh ) {
+	public void resetOnly( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pre = s.pre;
 		pre.reset();
 		bh.consume( pre );
 	}
 
 	/** One {@code put} (scan) on a holder holding one entry, after {@code reset}. */
 	@Benchmark
-	public void putScanOnly( Blackhole bh ) {
+	public void putScanOnly( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pre = s.pre;
 		pre.reset();
 		pre.put( sameKeys[ 0 ], 1 );
 		bh.consume( pre );
@@ -255,7 +300,8 @@ public class SizingBench {
 
 	/** One {@code putBlind} on the same holder. Delta against {@link #putScanOnly} is a single scan. */
 	@Benchmark
-	public void putBlindOnly( Blackhole bh ) {
+	public void putBlindOnly( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pre = s.pre;
 		pre.reset();
 		pre.putBlind( sameKeys[ 0 ], 1 );
 		bh.consume( pre );
@@ -263,18 +309,64 @@ public class SizingBench {
 
 	/** One array store at a known slot — the absolute floor for any fill step. */
 	@Benchmark
-	public void setValueAtOnly( Blackhole bh ) {
+	public void setValueAtOnly( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pre = s.pre;
 		pre.setValueAt( 0, 1 );
 		bh.consume( pre );
 	}
 
-	/** The same shape on the map arm: build a LinkedHashMap from a template map and overwrite the values. This is the cell that says whether a template is only cheap on a holder. */
+	// ---- the map arm: two controls, not one ----
+	//
+	// `templateCopyLinked` alone cannot answer "is a template only cheap on a holder", because it pays the map's key
+	// hash and bucket probe as well as the copy, so the gap it shows against `templateCopy` mixes two differences.
+	// And nobody builds a LinkedHashMap template to clone it: the production shape is a fresh map, presized, filled
+	// once. So the honest control is `presizedDirectFill`, and `templateCopyLinked` drops to a secondary question.
+
+	/**
+	 * The map arm's real baseline: a fresh {@code LinkedHashMap} sized so it never rehashes, filled with n puts.
+	 * Same keys, same values, same construction — no template, because production has no template to copy.
+	 */
+	@Benchmark
+	public void presizedDirectFill( Blackhole bh ) {
+		// HashMap putMapEntries uses the same sizing rule, so this is the capacity a fair comparison needs; the
+		// default 16 + 0.75 load factor would rehash twice on the way to 50 and inflate the arm.
+		int cap = (int)( occupancy / 0.75f ) + 1;
+		LinkedHashMap<Key, Object> m = new LinkedHashMap<Key, Object>( Math.max( cap, 16 ) );
+		for ( int i = 0; i < occupancy; i++ ) m.put( sameKeys[ i ], i + 1 );
+		bh.consume( m );
+	}
+
+	/** Secondary: copy a template map and overwrite the values. Answers "does a template help on a map at all", not "should we template". */
 	@Benchmark
 	public void templateCopyLinked( Blackhole bh ) {
 		LinkedHashMap<Key, Object> copy = new LinkedHashMap<Key, Object>( linkedTemplate );
 		for ( int i = 0; i < occupancy; i++ ) copy.put( sameKeys[ i ], i + 1 );
 		bh.consume( copy );
 	}
+
+	// ---- item 5's unmeasured claims ----
+
+	/**
+	 * The same template copy against a key cache that has evicted: {@code otherKeys} are distinct instances carrying
+	 * the same {@code h64}. The template holds the instances it was built from, so the fill must not consult the
+	 * cache at all — if this cell tracks {@link #templateCopy}, the identity advantage is structural; if it drifts
+	 * towards {@link #putScan}, the fill is resolving keys and something is wrong with the model.
+	 */
+	@Benchmark
+	public void templateCopyWithDistinctKeys( Blackhole bh ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
+		a.fromTemplate( templateData, templateHashes );
+		for ( int i = 0; i < occupancy; i++ ) a.setValueAt( i, otherKeys[ i ] );
+		bh.consume( a );
+	}
+
+	// ---- item 1 on the ordered shape: NOT MEASURED HERE, and cannot be ----
+	//
+	// `arguments` is TYPE_KV_LINKED, where `getE(int)` indexes positions directly, so a blind append that lost order
+	// would return the wrong argument with no error. This model has one holder shape and no type flag, so it cannot
+	// tell the two apart and a `putBlindOrdered` cell here would be a copy of `putBlind` with a name promising more
+	// than it delivers. That question belongs in the Lucee suite — `test/general/ScopeOrdering.cfc` plus a
+	// `defineArguments` fill — not in a bench that does not model order. Recorded in the README rather than faked.
 
 	// ---- growth: allocation per resize ----
 

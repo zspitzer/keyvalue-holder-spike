@@ -38,8 +38,10 @@ The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike:
 | `IteratorBench.entryHolder` vs `entryLinked` vs `keysArray` | the walk a bound scope hands to `for-in` / `structEach`: one reused `Entry`, one validated `getAtPair` per step. The bar is `LinkedHashMap`, which hands back the live `Node` and allocates nothing |
 | `SizingBench.resetThenFill` vs `freshThenFill` | pool reuse vs a fresh scope |
 | `SizingBench.putScan` vs `putBlind` vs `putBlindToggled` vs `putBlindOnPooled` | phase 6 gate: does removing the duplicate scan pay, and does a `setPutBlind` flag cost more than the scan saves? |
-| `SizingBench.templateCopy` vs `templateCopyLinked` | phase 6 item 5: a template of prebuilt keys/hashes copied per call, on the holder arm and on a `LinkedHashMap` arm |
-| `SizingBench.putBlindOnly` / `putScanOnly` / `resetOnly` / `setValueAtOnly` | the per-put probe — **tried, and retired**: one-op cells cannot resolve sub-ns work because the fixed per-op cost is larger than the difference. Kept for the `resetOnly` floor and the negative result |
+| `SizingBench.templateCopy` | phase 6 item 5: a template of prebuilt keys/hashes copied per call, then values written by slot index |
+| `SizingBench.presizedDirectFill` vs `templateCopyLinked` | the **map** control. `presizedDirectFill` is the production shape — a fresh map sized so it never rehashes, filled once, no template. `templateCopyLinked` clones a template map, which nobody does, so it is secondary. Both pay `Key.hashCode()` per entry where the holder pays one cached `long`, so neither is a fair "template" comparison against `templateCopy` |
+| `SizingBench.templateCopyWithDistinctKeys` | the template holds its own `Key` instances, so the fill must not consult a key cache. Tracks `templateCopy` if identity is structural |
+| `SizingBench.putBlindOnly` / `putScanOnly` / `resetOnly` / `setValueAtOnly` | the per-put probe — **tried, and retired**: one-op cells cannot resolve sub-ns work because the fixed per-op cost is larger than the difference. Moved to `Scope.Thread` scratch 2026-11-29 and the delta barely moved (13.98 vs 6.58 at n=13), so the shared field was a contributing cause, not the cause. Kept for the `resetOnly` floor and the negative result |
 | `FootprintBench` holder / linked / regular / chm | bytes per struct, which gates defaulting small structs to `TYPE_KV` |
 | `DeleteBench.removeBound` vs `removeWrapped` | the cost this design *adds*: compaction. Sizes × delete index 1 / 13 / 50 |
 Sizes are chosen from the census: Wheels clusters at 13-15 args, Preside goes up to 50. The 30-50 axis is the threshold question — whether a concurrent linear scan costs more than the monitor it removes.
@@ -63,9 +65,90 @@ jcstress/jcstress.bat stress-novalidate -Dkv.novalidate=true
 Negative control: `-Dkv.novalidate=true` drops the epoch re-validation on reads, so a clean run proves the validation is doing the work rather than the model being trivially safe.
 
 JMH runs 10 s per iteration by default, so a full grid is minutes, not seconds: 12 combos x 3 iterations is ~6 min. A quick cell needs `-wi 1 -i 1` and trimmed `-p`, not just `-f 1`.
-
 `jcstress.bat` fails visibly when the run matched no tests or reported no results — an empty run must not read as success.
 
+## Pre-flight: what this host is, before any number
+
+A capture with no machine line in it cannot be checked later. Two commands, both run before the first cell, both pasted into the capture file.
+
+```bat
+java -cp target/benchmarks.jar bench.Machine
+java -Xlog:jit+compilation=debug -jar target/benchmarks.jar -f 1 -wi 1 -i 1 "SizingBench.putScan$" -p occupancy=50
+```
+
+### 1. Vector width — `bench.Machine`
+
+Reads `MaxVectorSize` / `UseAVX` / `UseSuperWord` straight out of the running JVM via the HotSpot diagnostics bean, so it reports what C2 will actually emit, not what the CPU's marketing name says. `MaxVectorSize` is already clamped by the hardware at startup, so it is the honest answer to "how wide is a vector here".
+
+```
+host: Windows 11 10.0
+arch: amd64
+jdk: 25.0.5.1
+cpus: 8
+vector: 512-bit (AVX-512 class), UseAVX=3 (AVX512), MaxVectorSize=64
+superword: true
+```
+
+**This is why the line exists.** The spec's host caveat assumed a narrow-AVX laptop and concluded the scan was *inflated* here, making the `putBlind` advantage optimistic. Measured, this box is **full AVX-512** — so that inference was backwards, and any conclusion resting on it needs re-reading, not defending.
+
+If `superword: false` or `MaxVectorSize=0`, **stop**. Every fill delta in the run is meaningless: the scan was never vectorised in the first place, so there is nothing for `putBlind` to remove.
+
+### 2. JIT cleanliness — is the payload compiled, and did it stay compiled
+
+`-Xlog:jit+compilation=debug` gives compile level, `made not entrant`, and the reason. Read it for the payload methods, not for the JMH stub.
+
+**What good looks like** — `put` and the benchmark method both reach level 4 and are never retired:
+
+```
+bench.KeyValueArrHashed::put (195 bytes)
+bench.KeyValueArrHashed::put (195 bytes)          <- level 4, C2
+bench.KeyValueArrHashed::put   made not entrant: not used   <- C1 retired by C2, normal
+bench.SizingBench::putScan @ 14 (51 bytes) %      <- OSR into the loop
+```
+
+**What is noise, not a finding.** The generated `jmhTest` stub churns constantly — `OSR invalidation back branch`, `uncommon trap`, `OSR invalidation of lower level`. That is JMH's measurement loop re-compiling, and it happens on every run including good ones. Do not chase it. Likewise a one-shot `uncommon trap` in `String`, `CharacterData` or `Unsafe` during the first second is startup, not the hot path.
+
+**What fails the run:**
+
+- the payload method stuck at level 1–3, or `made not entrant` on it *during* measurement rather than after;
+- `COMPILE SKIPPED` for it;
+- more than one `made not entrant` on the payload with a reason other than `not used`.
+
+### 3. `-XX:-UseSuperWord` — the only vectorisation lever Temurin ships
+
+`TraceSuperWord` / `PrintOptoStatistics` are product-build-only and **absent from the Temurin build**, so a direct "did SuperWord vectorise this loop" log is not available. The flag toggle is the substitute: if turning it off changes nothing, either the loop was not vectorised or vectorisation is not what costs here.
+
+Run both arms, only the flag differing:
+
+```bat
+java -jar target/benchmarks.jar -f 2 -wi 3 -i 5 "SizingBench.putScan$" -p occupancy=50
+java -XX:-UseSuperWord -jar target/benchmarks.jar -f 2 -wi 3 -i 5 "SizingBench.putScan$" -p occupancy=50
+```
+
+**Measured 2026-11-29, this host, n=50, `putScan`, `-f 2 -wi 3 -i 5`:**
+
+| JDK | `UseSuperWord` on | off | Δ |
+| --- | ---: | ---: | ---: |
+| 25.0.5.1+2 | 649.4 ± 35.0 | 643.6 ± 25.9 | noise |
+| 27.0.1.0.2+1 | 656.0 ± 49.6 | **613.5 ± 12.4** | off ahead |
+
+**A wash on 25 and off-ahead on 27.** `put` reached C2 in every arm.
+
+That contradicts the **~72%** cost of `-XX:-UseSuperWord` the phase 6 spec carries. **The 72% does not reproduce here**, on either JDK, on the widest vector hardware in the program — and it is the number item 1's threshold is derived from. Until it is re-established on the dino host (and re-checked on a *hit scan*, which is what it was originally measured on — a fill averages n/2 compares, which may be the whole explanation), item 1's ≤64-key flat curve and its ~n=10 crossover are **unfounded on this evidence**.
+
+### Order of operations
+
+1. `verify.bat` — 11/11, or the numbers are on a broken invariant.
+2. `bench.Machine` — record the vector line.
+3. JIT log — confirm the payload is C2 and stays there.
+4. The cells, piped to `test-output/<tag>.txt`, exit code checked (`set -o pipefail`; don't mask JMH's RC through `tail`).
+
+## Process notes
+
+- **One holder, one thread.** A `KeyValueArrHashed` mutated inside a `@Benchmark` must live on a `@State( Scope.Thread )` subtype. On a `Scope.Benchmark` instance every field access goes through JMH's synchronized wrapper, and threads contend on the same holder. Both were real bugs here: `cursor` cost **10 ns per get** (10.6 → 0.6 once moved), and the toggle pair's ~2% delta was smaller than the contention it was measured through.
+- **`bh.consume()` once, after the loop.** Inside the fill loop it adds ~1.5–2 ns/iter and flattens exactly the curve being measured.
+- **`@State( Scope.Benchmark )` for immutable inputs only** — keys, templates, the prebuilt bound holder. Anything written goes in `Scratch`.
+- **One-op cells cannot resolve sub-ns work** (`*Only`, register 21). Retired; use same-`n` comparisons.
 ## jcstress shapes
 
 | Test | What it must never show |
@@ -128,7 +211,40 @@ One clean result fell out: `putBlindOnPooled` at n=0/1 (6.3 / 13.7) beats `putBl
 
 **The `*Only` cells do not work.** `putBlindOnly − resetOnly` ≈ 7 ns for three stores, while `setValueAtOnly` is 1.65 *total*. The fixed per-op cost dominates anything under ~5 ns, so a one-op cell cannot resolve sub-ns differences. **Retired — do not quote as per-put costs.** A methodology limit, not a finding about the holder.
 
-**The real result is the toggle.** `putBlindOnPooled` (426.2) vs `putBlindPooledNoToggle` (417.2) at n=50 = **~2%, ≈0.18 ns/put** — the flag and branch are nearly free, so the toggle survives on cost. The re-armed toggle also halved capture 1's broken cell (426 vs 693), which confirms the original measured 1 blind then 49 scanning.
+**The toggle result is WITHDRAWN (2026-11-29).** `putBlindOnPooled` (426.2) vs `putBlindPooledNoToggle` (417.2) at n=50 was read as ~2%, ≈0.18 ns/put. **Both cells mutated one `pooled` holder on the `@State( Scope.Benchmark )` instance**, so every `reset`, `ensureCapacity` and append was a store into memory other fork threads were reading — and the delta the pair was read against is smaller than that contention. **The toggle's cost is unmeasured.** Both cells now own a holder from `@State( Scope.Thread )` scratch; a single-sample smoke gave 119.7 vs 108.2 at n=13, which is noise. Re-run before quoting anything. What survives is capture 1's narrowing (426 vs 693) confirming the original measured 1 blind then 49 scanning.
+### JDK 25 vs 27, same host, same hardware (`jdk25-grid.txt` / `jdk27-grid.txt`, 2026-11-29)
+
+`-f 2 -wi 3 -i 5`, 500 ms iterations, AverageTime, ns/op. **25.0.5.1+2** vs **27.0.1.0.2+1**, both Temurin, both reporting `UseAVX=3`/`MaxVectorSize=64`/`UseSuperWord=true` so the arms are comparable. Rebuilt cells (`Scratch`, `presizedDirectFill`) — this is **not** comparable to capture 1 above, which used the broken `Scope.Benchmark` state.
+
+| occ | cell | JDK 25 | JDK 27 |
+| ---: | --- | ---: | ---: |
+| 0 | `putScan` | 13.3 ± 3.4 | 11.8 ± 0.5 |
+| 0 | `putBlind` | 11.4 ± 0.2 | 11.9 ± 0.9 |
+| 0 | `templateCopy` | 17.7 ± 0.3 | 18.1 ± 0.4 |
+| 0 | `presizeExact` | 11.7 ± 0.7 | 11.6 ± 0.3 |
+| 0 | `presizedDirectFill` | 5.9 ± 0.7 | 4.9 ± 0.3 |
+| 1 | `putScan` | 17.8 ± 0.2 | 19.3 ± 1.4 |
+| 1 | `putBlind` | 18.6 ± 0.9 | 19.0 ± 0.7 |
+| 1 | `templateCopy` | 44.3 ± 6.1 | 32.2 ± 1.5 |
+| 4 | `putScan` | 45.2 ± 1.1 | 43.8 ± 1.5 |
+| 4 | `putBlind` | 41.6 ± 0.7 | 41.0 ± 1.7 |
+| 4 | `templateCopy` | 45.0 ± 1.7 | 39.5 ± 1.2 |
+| 13 | `putScan` | 126.2 ± 1.8 | 126.6 ± 4.5 |
+| 13 | `putBlind` | 112.4 ± 6.3 | 102.7 ± 2.2 |
+| 13 | `templateCopy` | 68.8 ± 2.1 | 63.0 ± 3.3 |
+| 13 | `presizeExact` | 128.1 ± 4.3 | 127.8 ± 6.3 |
+| 13 | `presizedDirectFill` | 147.7 ± 7.1 | 146.7 ± 4.3 |
+| 50 | `putScan` | 657.6 ± 27.2 | 661.8 ± 49.3 |
+| 50 | `putBlind` | 388.7 ± 9.5 | 386.7 ± 8.6 |
+| 50 | `templateCopy` | 183.2 ± 8.1 | 180.4 ± 5.2 |
+| 50 | `presizeExact` | 639.3 ± 12.3 | 633.9 ± 8.2 |
+| 50 | `presizedDirectFill` | 555.6 ± 37.7 | 554.9 ± 15.5 |
+
+**Three things this settles:**
+
+1. **The threshold is not a C2-version property.** Every n=13 and n=50 cell is identical inside the bars. Templates are mildly better on 27 at small `n` (−12% at 4, −8% at 13), not enough to move a crossover.
+2. **Exact sizing does not beat the blind path.** `presizeExact` ≡ `putScan` on both JDKs (639 vs 658 on 25; 634 vs 662 on 27) — same code path, correctly presized, so that equality is the harness agreeing with itself. **`putBlind` is −41% below both at n=50.** The phase 3 smoke's "501.0 vs 569.4" did not reproduce.
+3. **The harness sanity check holds.** Five cells spanning 4× in cost, two JDKs, and the two that *should* agree do agree within 3%.
 
 ### Resize allocation (`growth.txt`, same flags)
 

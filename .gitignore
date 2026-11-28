@@ -15,3 +15,12 @@ gc*.log
 /jcstress-results-*
 /es/
 /esults/
+
+# jcstress artefacts live under jcstress/, not the repo root — the anchored patterns
+# above (/es/, /esults/, /jcstress-results-*) never matched them.
+jcstress/es/
+jcstress/esults/
+jcstress/jcstress-results-*
+
+# local scratch
+.scratch-ignore
