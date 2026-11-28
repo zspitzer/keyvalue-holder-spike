@@ -50,6 +50,12 @@ on:
         type: choice
         options: [ 'on', 'off' ]
         default: 'on'
+      profile:
+        # The follow-up that turns the n=50 delta into a mechanism. perfasm if the runner allows
+        # perf, else the gc + stack profilers with a warning saying why. Never fails the job.
+        description: 'Profile putScan/putBlind at occupancy=50'
+        type: boolean
+        default: false
 
 jobs:
   arm:
@@ -137,6 +143,14 @@ jobs:
           fi
           bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
           test "${PIPESTATUS[0]}" -eq 0
+
+      - name: profile the scan (why does putScan degrade with n)
+        if: ${{ inputs.profile }}
+        run: |
+          # Not `set -e`: a profile that cannot run is a gap in evidence, not a broken build.
+          set -uo pipefail
+          bash ci/profile-scan.sh 50 putScan 2>&1 | tee profile.txt
+          echo "profile exit: $?"
 
       - name: jmh smoke (shape only, not numbers)
         if: ${{ inputs.grid == 'off' }}
@@ -266,6 +280,8 @@ jobs:
             jcstress.txt
             summary.txt
             grid.txt
+            profile.txt
+            profile/
             jmh-smoke.txt
             novalidate.txt
             novalidate-summary.txt
@@ -315,6 +331,14 @@ jobs:
           fi
           bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
           test "${PIPESTATUS[0]}" -eq 0
+
+      - name: profile the scan (why does putScan degrade with n)
+        if: ${{ inputs.profile }}
+        run: |
+          # Not `set -e`: a profile that cannot run is a gap in evidence, not a broken build.
+          set -uo pipefail
+          bash ci/profile-scan.sh 50 putScan 2>&1 | tee profile.txt
+          echo "profile exit: $?"
 
       - name: jmh smoke (shape only, not numbers)
         if: ${{ inputs.grid == 'off' }}
@@ -381,5 +405,7 @@ jobs:
             jcstress.txt
             summary.txt
             grid.txt
+            profile.txt
+            profile/
             jmh-smoke.txt
             results
