@@ -1,0 +1,9 @@
+# The ci/ scripts run on Linux runners and on bash under Git Bash. A CRLF shebang
+# ("#!/usr/bin/env bash\r") fails with a confusing "bad interpreter" and no clue why, so pin
+# these to LF regardless of core.autocrlf. This repo is checked out on Windows with
+# autocrlf=true, which is exactly the setup that would otherwise corrupt them.
+ci/*.sh   text eol=lf
+ci/*.awk  text eol=lf
+
+# Workflow files are parsed by GitHub, not run locally, but LF avoids any surprise there too.
+.github/workflows/*.yml text eol=lf

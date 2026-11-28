@@ -1,10 +1,20 @@
 name: kv-spike
 
-# KV phase 6 spike: correctness on a weakly ordered CPU, and a JMH smoke test.
+# KV phase 6 spike: correctness on a weakly ordered CPU, and the threshold sweep as ratios.
 #
-# The point of the arm leg is NOT numbers. It is: does the holder behave when stores can be observed out of order.
-# x86 does not reorder stores, so a clean x86 result proves nothing about BlindAppendVsPublish / PublishThenRead.
-# GitHub runners are 4-core and shared; treat every JMH figure here as shape-only, never an absolute.
+# Two different jobs with two different standards of evidence:
+#
+#   jcstress   - correctness. Binary. Clean or not. The arm leg exists because x86 does not
+#                reorder stores, so a clean x86 result proves nothing about the publish window.
+#   jmh grid   - thresholds. RATIOS ONLY. A shared runner cannot resolve 10-15% gaps between
+#                two sequential measurements, and the gaps being decided at n=4-6 ARE 10-15%.
+#                The report prints an error bar on every ratio and refuses to call a straddling
+#                one a threshold. Do not quote an absolute ns/op from here, ever.
+#
+# The -p sweep and cell list live in ci/jmh-grid.sh; the arithmetic in ci/thresholds.awk; the
+# jcstress leg and its assertions in ci/jcstress.sh. Those are shared by both jobs on purpose:
+# the arm and x86 copies used to be hand-maintained duplicates, and the one real bug in the
+# grep survived in both copies as a result.
 
 on:
   workflow_dispatch:
@@ -27,6 +37,11 @@ on:
       repeat:
         description: 'How many times to repeat the jcstress run (more chances to catch a rare reordering)'
         default: '2'
+      grid:
+        description: 'JMH threshold sweep'
+        type: choice
+        options: [ 'off', 'quick', 'full' ]
+        default: 'quick'
 
 jobs:
   arm:
@@ -46,115 +61,83 @@ jobs:
           set -euo pipefail
           nproc
           java -version 2>&1 | head -3
-          # The phase 6 host surprise: a box assumed to be narrow-AVX turned out to be full AVX-512, which inverted
-          # every conclusion drawn from it. Never run a capture without this line.
+          # The phase 6 host surprise: a box assumed to be narrow-AVX turned out to be full
+          # AVX-512, which inverted every conclusion drawn from it. Never capture without this.
           java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
 
       - name: build
-        run: mvn -B -q -f jcstress/pom.xml -DskipTests package
+        run: |
+          mvn -B -q -f jcstress/pom.xml -DskipTests package
+          mvn -B -q -DskipTests package
 
       - name: jcstress
-        run: |
-          # pipefail everywhere: a run in the spike was wasted because the exit code went through `tail`.
-          set -euo pipefail
-          rc=0
-          # -jvmArgs disables the flag matrix. Without it jcstress plans hundreds of configs per test and the job
-          # never finishes. One config, repeated, so a rare reordering gets more chances.
-          # Do NOT pass -c. ubuntu-24.04-arm has 2 cores, not 4: asking for 4 makes jcstress print usage and
-          # exit non-zero before running a single test, which looks exactly like "the arms found nothing".
-          # Let jcstress take what the runner has and record nproc in the machine step.
-          for i in $(seq 1 "${{ inputs.repeat }}"); do
-            echo "=== iteration $i" | tee -a jcstress.txt
-            java -jar jcstress/target/jcstress.jar \
-              -v \
-              -m "${{ inputs.mode }}" \
-              -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
-              -r "results/$i" 2>&1 \
-              | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
-          done
-          # summarise into a SEPARATE file: grepping a file you are appending to in the same pipeline races
-          {
-            echo "--- per-arm summary"
-            grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
-            echo "--- failures"
-            grep -Ei 'FAILED|Observed forbidden state' jcstress.txt || true
-          } | tee summary.txt
-          # ResetVsGet is a known pre-existing failure in the model (unguarded reset() on a published holder).
-          # Surface it without letting it mask a real FORBIDDEN in another arm.
-          # Match 'Observed forbidden state' (the failure summary line), NOT the word 'Forbidden'. That word is
-          # also an outcome-table COLUMN header and appears in every arm's results block whether it fired or not,
-          # so grepping it reports a violation on a clean run.
-          if grep -i 'Observed forbidden state' jcstress.txt | grep -qv 'ResetVsGet'; then
-            echo "::error::a forbidden outcome was observed on an arm other than ResetVsGet"
-            exit 1
-          fi
-          # ResetVsGet's forbidden null is the known pre-existing failure; surface it, do not fail on it.
-          grep -i 'Observed forbidden state' jcstress.txt | grep -q 'ResetVsGet' &&             echo "note: ResetVsGet reported its known forbidden null (pre-existing, not phase 6)"
+        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results
 
-          if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
-            echo "::error::a test failed that is not ResetVsGet"
-            exit 1
-          fi
-          exit 0
-
-      # THE NEGATIVE CONTROL. Without it, every green run above is worthless: a suite that cannot observe a torn read
-      # passes trivially. -Dkv.novalidate=true drops the epoch re-validation on reads, so these two arms MUST now
-      # report FORBIDDEN. If they do not, the arms are blind - fix the test, not the code.
-      # No `set -e` here: the failing run is the expected outcome, and its exit code is the assertion.
+      # THE NEGATIVE CONTROL. Without it every green run above is worthless: a suite that cannot
+      # observe a torn read passes trivially. -Dkv.novalidate=true drops the epoch re-validation
+      # on reads, so the epoch arms MUST now report FORBIDDEN. If they do not, fix the test.
+      #
+      # No `set -e`: the failing run is the expected outcome and its exit code is the assertion.
       - name: negative control (must fail)
         run: |
           set -uo pipefail
           rc=0
           # Two independent controls, and they fire for DIFFERENT reasons. Neither is optional.
           #
-          # (1) EPOCH ARM - UpdateVsGet re-writes an existing key, which is the only put path that does the odd-epoch
-          # dance (putLocked: EPOCH.setOpaque e+1 -> store -> EPOCH.setRelease e+2). Dropping the reader's
-          # `h == x && x.epoch == e` check must let it see a half-written slot. This is the control that proves
-          # -Dkv.novalidate works at all.
+          # (1) EPOCH ARMS - UpdateVsGet re-writes an existing key, the only put path that does the
+          # odd-epoch dance (putLocked: EPOCH.setOpaque e+1 -> store -> EPOCH.setRelease e+2).
+          # Dropping the reader's `h == x && x.epoch == e` check must let it see a half-written
+          # slot. This is the control that proves -Dkv.novalidate works at all.
           #
-          # (2) PUBLICATION ARMS - BlindAppendVsPublish / PublishThenRead race putBlind + bind() against get().
-          # putBlind NEVER touches epoch (append is ELEMENT.setRelease + COUNT.setRelease, the epoch does not move),
-          # so NO_VALIDATE is structurally irrelevant to them. They are in this step because they are the arms the
-          # ARM job exists for, NOT because they validate the knob. On x86 they cannot fail at all (stores are not
-          # reordered), which is why this control is meaningful only on the arm runner.
+          # (2) PUBLICATION ARMS - BlindAppendVsPublish / PublishThenRead race putBlind + bind()
+          # against get(). putBlind NEVER touches epoch (append is ELEMENT.setRelease +
+          # COUNT.setRelease, the epoch does not move), so NO_VALIDATE is structurally irrelevant
+          # to them. They are here because they are the arms the ARM job exists for, NOT because
+          # they validate the knob. On x86 they cannot fail at all (no store reordering).
           java -jar jcstress/target/jcstress.jar \
             -t 'bench\.KeyValueStress\.(UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete|BlindAppendVsPublish|PublishThenRead)' \
             -m "${{ inputs.mode }}" \
             -jvmArgs '-XX:+UnlockDiagnosticVMOptions -Dkv.novalidate=true' \
             -r results/novalidate 2>&1 \
             | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a novalidate.txt || rc=$?
-          # Grep the transcript, not the exit code. jcstress can exit 0 with a FORBIDDEN outcome recorded.
-          # jcstress says "Observed forbidden state: ..." - case-insensitive, or this never matches.
+          # Grep the transcript, not the exit code. jcstress can exit 0 with a FORBIDDEN recorded.
           if ! grep -qi 'Observed forbidden state' novalidate.txt; then
-            echo "::error::negative control did not fire. With epoch validation disabled, UpdateVsGet /"
-            echo "::error::DeleteShiftVsPositional / IteratorPairVsDelete still reported no FORBIDDEN. Either the"
-            echo "::error::arms cannot observe a torn read on this host, or -Dkv.novalidate is not reaching the fork."
-            echo "::error::NOTE: on x86 this is EXPECTED (no store reordering) - this step is an arm-only control."
+            echo "::error::negative control did not fire. With epoch validation disabled the epoch"
+            echo "::error::arms still reported no FORBIDDEN. Either the arms cannot observe a torn"
+            echo "::error::read on this host, or -Dkv.novalidate is not reaching the fork."
+            echo "::error::NOTE: on x86 this is EXPECTED (no store reordering) - arm-only control."
             exit 1
           fi
-          # The hit must be on an EPOCH arm, not on the publication arms. A FORBIDDEN on BlindAppendVsPublish
-          # alone would mean the two mechanisms got conflated and the control proves nothing.
+          # The hit must be on an EPOCH arm, not on the publication arms. A FORBIDDEN on
+          # BlindAppendVsPublish alone would mean the two mechanisms got conflated.
           if ! grep -i 'Observed forbidden state' novalidate.txt | grep -qE 'UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete'; then
-            echo "::error::a FORBIDDEN outcome appeared, but not on an epoch arm - the control did not exercise"
-            echo "::error::the epoch re-validation path, so it does not prove the knob works"
+            echo "::error::a FORBIDDEN outcome appeared, but not on an epoch arm - so the control"
+            echo "::error::did not exercise the epoch re-validation path and proves nothing"
             exit 1
           fi
           grep -E 'FORBIDDEN|RESULT' novalidate.txt | tee -a novalidate-summary.txt || true
           echo "negative control fired on an epoch arm as required (run exit code was $rc, ignore it)"
 
-      - name: jmh smoke (shape only, not numbers)
+      - name: jmh threshold grid (ratios only)
+        if: ${{ inputs.grid != 'off' }}
         run: |
           set -euo pipefail
-          mvn -B -q -DskipTests package
-          # One param, one fork. This proves the jar runs on this arch, nothing more.
-          # Do NOT read these as results: 4 shared cores and a 10-15% signal cannot resolve 10-15% gaps.
+          # pipefail: a run in this spike was wasted because the exit code went through `tail`.
+          bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: jmh smoke (shape only, not numbers)
+        if: ${{ inputs.grid == 'off' }}
+        run: |
+          set -euo pipefail
+          # Proves the jar runs on this arch, nothing more. One param, one fork.
           java -jar target/benchmarks.jar \
             "SizingBench.(putScan|putBlind|templateCopy)$" \
             -p occupancy=13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
 
-      # A human-readable summary on the run page. Saves reading transcripts to answer "which arms ran, and did any of
-      # them break" - the two questions that took several greps and one wrong claim in the phase 6 notes.
-      # Everything here is derived from jcstress.txt / novalidate.txt / jmh-smoke.txt, no new state.
+      # A human-readable summary on the run page. Saves grepping transcripts to answer "which arms
+      # ran, and did any break" - the two questions that took several greps and one wrong claim.
+      # Everything here is derived from files already written; no new state.
       - name: step summary
         if: always()
         run: |
@@ -172,16 +155,17 @@ jobs:
             echo
           } >> "$S"
 
-          # Which arms reached the runner at all. jcstress silently skips anything needing more threads than it has
-          # ("3 actors: No scheduling is possible"), so a suite that ran 12 of 13 looks exactly like a clean 13.
+          # Which arms reached the runner at all. jcstress silently skips anything needing more
+          # threads than it has ("3 actors: No scheduling is possible"), so a suite that ran 12 of
+          # 13 looks exactly like a clean 13. ci/jcstress.sh fails on that, and this shows it.
           {
             echo "### Arms"
             echo
             if grep -q 'would not run' jcstress.txt 2>/dev/null; then
               echo "> **dropped for thread count:** $(grep -B2 'would not run' jcstress.txt | grep -oE '^ *[0-9]+ actors' | tr -d ' ' | tr '\n' ' ')"
               echo ">"
-              echo "> jcstress prints this before the run. Any arm it names did **not** execute, so a green run here means"
-              echo "> nothing about those arms."
+              echo "> jcstress prints this before the run. Any arm it names did **not** execute, so a"
+              echo "> green run here means nothing about those arms."
               echo
             fi
             ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' jcstress.txt 2>/dev/null | sed -E 's/.*\.//' | sort -u)
@@ -206,7 +190,7 @@ jobs:
             echo
           } >> "$S"
 
-          # The negative control is the assertion that the suite can see a torn read at all. State it plainly.
+          # The negative control is the assertion that the suite can see a torn read at all.
           {
             echo "### Negative control"
             echo
@@ -216,23 +200,47 @@ jobs:
               echo
               grep -i 'Observed forbidden state' novalidate.txt | sed -E 's/ \[-XX.*//' | sort | uniq -c | sed -E 's/^ +([0-9]+) /- **\1x** /'
             else
-              echo "**Did not fire** - with epoch validation disabled nothing was flagged, so the arms above cannot"
-              echo "observe a torn read and their green result proves nothing."
+              echo "**Did not fire** - with epoch validation disabled nothing was flagged, so the"
+              echo "arms above cannot observe a torn read and their green result proves nothing."
             fi
             echo
           } >> "$S"
 
-          # JMH smoke: shape only. Label it so nobody quotes it.
-          {
-            echo "### JMH smoke (shape only, not numbers)"
-            echo
-            echo "${{ inputs.arch }} runner, $(nproc) shared cores, ±20% bars, 300 ms windows. Ordering only."
-            echo
-            echo "| cell | ns/op |"
-            echo "| --- | ---: |"
-            awk '/^# Benchmark: /{split($3,p,"."); b=p[length(p)]} /^Result "/{getline; print "| `" b "` | " $1 " |"}' jmh-smoke.txt 2>/dev/null || echo "| (no result) | |"
-            echo
-          } >> "$S"
+          # THE THRESHOLD REPORT. Ratios, with a bar on every one, and "straddles" instead of a
+          # threshold wherever the bar crosses 1.0. The banner is part of the output, not a
+          # footnote: this is the section someone will screenshot.
+          if [ -f grid.txt ]; then
+            {
+              echo "### Thresholds (arm) - ratios, not numbers"
+              echo
+              echo "> Two cells from the same run on a **shared, $(nproc)-core** runner. The ratio"
+              echo "> cancels the host's systematic error; it does not cancel drift between the two"
+              echo "> measurements. A row marked \`straddles\` is **not a threshold**. Nothing here is"
+              echo "> quotable as an absolute ns/op."
+              echo
+              awk -v label="arm64/JDK${{ inputs.jdk }}" -f ci/thresholds.awk grid.txt
+            } >> "$S"
+          else
+            {
+              echo "### Thresholds (arm)"
+              echo
+              echo "Grid did not run (\`grid=${{ inputs.grid }}\`)."
+              echo
+            } >> "$S"
+          fi
+
+          if [ -f jmh-smoke.txt ]; then
+            {
+              echo "### JMH smoke (shape only, not numbers)"
+              echo
+              echo "${{ inputs.arch }} runner, $(nproc) shared cores, ±20% bars, 300 ms windows. Ordering only."
+              echo
+              echo "| cell | ns/op |"
+              echo "| --- | ---: |"
+              awk '/^# Benchmark: /{split($3,p,"."); b=p[length(p)]} /^Result "/{getline; print "| `" b "` | " $1 " |"}' jmh-smoke.txt 2>/dev/null || echo "| (no result) | |"
+              echo
+            } >> "$S"
+          fi
 
           echo "wrote $S"
 
@@ -243,14 +251,17 @@ jobs:
           path: |
             jcstress.txt
             summary.txt
+            grid.txt
             jmh-smoke.txt
             novalidate.txt
             novalidate-summary.txt
             results
+
   x86:
     if: ${{ inputs.arch == 'x86' || inputs.arch == 'both' }}
-    # The control. A difference between your laptop and arm is uninterpretable; a difference between these two
-    # runners on the same fleet and JDK is architecture.
+    # The control. A difference between a laptop and arm is uninterpretable - arch, or clock, or
+    # cache, or shared-host noise? A difference between these two runners on the same fleet, same
+    # JDK, same workflow is architecture. Without it the arm delta is just another host.
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -269,45 +280,78 @@ jobs:
           java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
 
       - name: build
-        run: mvn -B -q -f jcstress/pom.xml -DskipTests package
+        run: |
+          mvn -B -q -f jcstress/pom.xml -DskipTests package
+          mvn -B -q -DskipTests package
 
       - name: jcstress
+        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results
+
+      # NOTE: no negative control here, and that is deliberate. The control depends on store
+      # reordering, which x86 does not do, so it cannot fire on this host. Running it anyway would
+      # either fail the job or teach everyone to ignore a red step. The arm job carries it.
+
+      - name: jmh threshold grid (ratios only)
+        if: ${{ inputs.grid != 'off' }}
         run: |
           set -euo pipefail
-          rc=0
-          for i in $(seq 1 "${{ inputs.repeat }}"); do
-            echo "=== iteration $i" | tee -a jcstress.txt
-            java -jar jcstress/target/jcstress.jar \
-              -v \
-              -m "${{ inputs.mode }}" \
-              -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
-              -r "results/$i" 2>&1 \
-              | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
-          done
-          # summarise into a SEPARATE file: grepping a file you are appending to in the same pipeline races
-          {
-            echo "--- per-arm summary"
-            grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
-            echo "--- failures"
-            grep -Ei 'FAILED|Observed forbidden state' jcstress.txt || true
-          } | tee summary.txt
-          # ResetVsGet is a known pre-existing failure in the model (unguarded reset() on a published holder).
-          # Surface it without letting it mask a real FORBIDDEN in another arm.
-          # Match 'Observed forbidden state' (the failure summary line), NOT the word 'Forbidden'. That word is
-          # also an outcome-table COLUMN header and appears in every arm's results block whether it fired or not,
-          # so grepping it reports a violation on a clean run.
-          if grep -i 'Observed forbidden state' jcstress.txt | grep -qv 'ResetVsGet'; then
-            echo "::error::a forbidden outcome was observed on an arm other than ResetVsGet"
-            exit 1
-          fi
-          # ResetVsGet's forbidden null is the known pre-existing failure; surface it, do not fail on it.
-          grep -i 'Observed forbidden state' jcstress.txt | grep -q 'ResetVsGet' &&             echo "note: ResetVsGet reported its known forbidden null (pre-existing, not phase 6)"
+          bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
+          test "${PIPESTATUS[0]}" -eq 0
 
-          if grep -E '\[FAILED\]' jcstress.txt | grep -qv 'ResetVsGet'; then
-            echo "::error::a test failed that is not ResetVsGet"
-            exit 1
+      - name: jmh smoke (shape only, not numbers)
+        if: ${{ inputs.grid == 'off' }}
+        run: |
+          set -euo pipefail
+          java -jar target/benchmarks.jar \
+            "SizingBench.(putScan|putBlind|templateCopy)$" \
+            -p occupancy=13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
+
+      # The x86 report is the CONTROL for the arm one. It is emitted here so the two can be read
+      # side by side without downloading anything.
+      - name: step summary
+        if: always()
+        run: |
+          set -uo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          {
+            echo "## kv-spike x86 (control) - JDK ${{ inputs.jdk }}, mode \`${{ inputs.mode }}\`"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| cores (nproc) | $(nproc) |"
+            echo "| arch | $(uname -m) |"
+            echo "| java | $(java -version 2>&1 | head -1) |"
+            echo "| vector | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
+            echo
+            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' jcstress.txt 2>/dev/null | sed -E 's/.*\.//' | sort -u)
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' jcstress.txt 2>/dev/null | grep -v ResetVsGet | wc -l)**"
+            echo
+          } >> "$S"
+
+          if [ -f grid.txt ]; then
+            {
+              echo "### Thresholds (x86, the architecture control) - ratios, not numbers"
+              echo
+              echo "> Read against the arm job's section. **A ratio that agrees between the two is an"
+              echo "> architecture-independent threshold; one that moves is the whole reason this job"
+              echo "> exists.** Same caveat: bars, and \`straddles\` is not a threshold."
+              echo
+              awk -v label="x86/JDK${{ inputs.jdk }}" -f ci/thresholds.awk grid.txt
+            } >> "$S"
           fi
-          exit 0
+
+          if [ -f jmh-smoke.txt ]; then
+            {
+              echo "### JMH smoke (shape only, not numbers)"
+              echo
+              echo "| cell | ns/op |"
+              echo "| --- | ---: |"
+              awk '/^# Benchmark: /{split($3,p,"."); b=p[length(p)]} /^Result "/{getline; print "| `" b "` | " $1 " |"}' jmh-smoke.txt 2>/dev/null || echo "| (no result) | |"
+              echo
+            } >> "$S"
+          fi
+
+          echo "wrote $S"
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -316,4 +360,6 @@ jobs:
           path: |
             jcstress.txt
             summary.txt
+            grid.txt
+            jmh-smoke.txt
             results
