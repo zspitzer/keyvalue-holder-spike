@@ -33,19 +33,33 @@ public class DeleteBench {
 
 	KeyValueArrHashed bound;
 	MapArr wrapped;
-	// Keys are built once per invocation so the measured op pays the scan and compaction, not a fresh hash
+	// Keys are immutable, so {@link #keys()} builds them once per trial; only the holder is rebuilt per invocation.
 	Key[] keys;
+	// Delete target, clamped to this combination's size. `@Param` runs the full Cartesian product, so `size=5` with
+	// `index=50` is a legitimate combination that used to index past the end of `keys` and throw. Deriving it here
+	// rather than in the benchmark keeps the lookup out of the measured op.
+	int targetIdx;
+	/**
+	 * The keys are immutable and identical for every invocation, so they are built once per trial. They used to be
+	 * built inside the per-invocation refill, which put `size` fresh `Key` constructions (each hashing a String) inside
+	 * the measured region and polluted both the timing and the GC profile.
+	 */
+	@Setup( org.openjdk.jmh.annotations.Level.Trial )
+	public void keys() {
+		keys = new Key[ size ];
+		for ( int i = 1; i <= size; i++ )
+			keys[ i - 1 ] = new Key( "k" + i );
+		targetIdx = Math.min( index, size ) - 1;
+	}
 
+	/** The holder has to be rebuilt per invocation — the benchmark deletes from it — but only the holder, not the keys. */
 	@Setup( org.openjdk.jmh.annotations.Level.Invocation )
 	public void refill() {
 		bound = new KeyValueArrHashed( size < 16 ? 16 : size * 2 );
 		wrapped = new MapArr( size < 16 ? 16 : size * 2, true );
-		keys = new Key[ size ];
 		for ( int i = 1; i <= size; i++ ) {
-			Key k = new Key( "k" + i );
-			keys[ i - 1 ] = k;
-			bound.put( k, i );
-			wrapped.put( k, i );
+			bound.put( keys[ i - 1 ], i );
+			wrapped.put( keys[ i - 1 ], i );
 		}
 		bound.bind();
 		wrapped.bind();
@@ -53,15 +67,15 @@ public class DeleteBench {
 
 	@Benchmark
 	public boolean removeBound() {
-		boolean removed = bound.remove( keys[ index - 1 ] );
-		bound.put( keys[ index - 1 ], index );   // delete-then-re-add, back at the tail
+		boolean removed = bound.remove( keys[ targetIdx ] );
+		bound.put( keys[ targetIdx ], index );   // delete-then-re-add, back at the tail
 		return removed;
 	}
 
 	@Benchmark
 	public boolean removeWrapped() {
-		boolean removed = wrapped.remove( keys[ index - 1 ] );
-		wrapped.put( keys[ index - 1 ], index );
+		boolean removed = wrapped.remove( keys[ targetIdx ] );
+		wrapped.put( keys[ targetIdx ], index );
 		return removed;
 	}
 }

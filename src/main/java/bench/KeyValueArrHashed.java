@@ -802,13 +802,18 @@ public final class KeyValueArrHashed {
 	}
 
 	/**
-	 * A template copied into a fresh holder, then filled with values. The keys and hashes arrive by arraycopy — the
-	 * half a template buys — so only the value slots are written afterwards.
+	 * A fresh holder built straight from a template. The allocation the capacity constructor would have made and
+	 * zeroed is never zeroed, because both arrays are sized to the template and filled in one step — this is the
+	 * `copyTo` shape, not "allocate, then overwrite". `templateCopy` used to build with
+	 * `new KeyValueArrHashed( occupancy )` and copy over both arrays, paying an allocation and a zeroing pass for
+	 * values that were immediately discarded, inside the cell whose whole claim is that a copy is cheap.
 	 */
-	void fromTemplate( Object[] data, long[] hashes ) {
-		System.arraycopy( data, 0, h.data, 0, data.length );
-		System.arraycopy( hashes, 0, h.hashes, 0, hashes.length );
-		h.count = hashes.length;
+	static KeyValueArrHashed fromTemplate( Object[] data, long[] hashes ) {
+		long[] nh = new long[ hashes.length ];
+		Object[] nd = new Object[ data.length ];
+		System.arraycopy( hashes, 0, nh, 0, hashes.length );
+		System.arraycopy( data, 0, nd, 0, data.length );
+		return new KeyValueArrHashed( nd, nh, hashes.length );
 	}
 
 	/** Write the value of an already-present key by slot index, which a template fill can do without a lookup. */

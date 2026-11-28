@@ -29,12 +29,64 @@ public final class Verify {
 		check( "a published resize publishes a new holder", Verify::resizePublishesWhenBound );
 		check( "published mode under contention loses nothing", Verify::concurrentBuild );
 		check( "hash collision still resolves the right key", Verify::hashCollision );
+		check( "blind append keeps insertion order", Verify::blindKeepsOrder );
+		check( "blind flag falls back once published", Verify::blindFallsBackWhenPublished );
+		check( "a duplicate blind append corrupts visibly", Verify::blindDuplicateCorrupts );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
 			System.exit( 1 );
 		}
 		System.out.println( "PASS" );
+	}
+
+	/**
+	 * Item 1's order invariant. `arguments` is TYPE_KV_LINKED and `getE(int)` indexes positions directly, so a blind
+	 * append that lost order would return the wrong argument with no error. The benchmark does not model order, so
+	 * this is the only place the claim is checked.
+	 */
+	private static void blindKeepsOrder() {
+		KeyValueArrHashed a = new KeyValueArrHashed( 13 );
+		Key[] keys = new Key[13];
+		for ( int i = 0; i < 13; i++ ) {
+			keys[ i ] = new Key( "k" + ( i + 1 ) );
+			a.putBlind( keys[ i ], i + 1 );
+		}
+		Key[] got = a.keys();
+		for ( int i = 0; i < 13; i++ ) {
+			if ( got[ i ] != keys[ i ] ) throw new AssertionError( "position " + i + " is " + got[ i ] + ", want " + keys[ i ] );
+			eq( a.getAt( i ), i + 1, "getAt(" + i + ")" );
+		}
+	}
+
+	/**
+	 * The toggle's safety rule: `putBlind` on a published holder must take `putBound`, not corrupt a snapshot a reader
+	 * was told was safe. This is the "falls back, never corrupts" claim, and it is the one that has no benchmark.
+	 */
+	private static void blindFallsBackWhenPublished() {
+		KeyValueArrHashed a = new KeyValueArrHashed( 4 );
+		a.putBlind( new Key( "k1" ), 1 );
+		a.bind();
+		a.setPutBlind( true );
+		a.setEL( new Key( "k2" ), 2 );
+		if ( !a.isBound() ) throw new AssertionError( "lost published state" );
+		eq( a.size(), 2, "size after a blind write to a published holder" );
+		eq( a.get( new Key( "k1" ) ), 1, "k1 after the fallback" );
+		eq( a.get( new Key( "k2" ) ), 2, "k2 after the fallback" );
+	}
+
+	/**
+	 * Pins the documented failure so nobody "fixes" it into a silent guard. A mis-set flag on a duplicate key gives
+	 * two live slots: `size()` over-counts and `getAt` answers the stale first value. No exception, no log — which is
+	 * why the invariant is a call-site proof and not a runtime check.
+	 */
+	private static void blindDuplicateCorrupts() {
+		KeyValueArrHashed a = new KeyValueArrHashed( 4 );
+		Key dup = new Key( "dupe" );
+		a.putBlind( dup, "first" );
+		a.putBlind( new Key( "dupe" ), "second" );
+		if ( a.size() != 2 ) throw new AssertionError( "expected the documented over-count, got size " + a.size() );
+		eq( a.get( dup ), "first", "get answers the first slot" );
 	}
 
 	private static void check( String name, Runnable r ) {

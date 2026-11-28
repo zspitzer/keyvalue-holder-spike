@@ -24,3 +24,6 @@ jcstress/jcstress-results-*
 
 # local scratch
 .scratch-ignore
+
+# jcstress writes its HTML report to ./results by default
+/results/

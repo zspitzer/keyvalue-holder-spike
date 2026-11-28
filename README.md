@@ -41,6 +41,7 @@ The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike:
 | `SizingBench.templateCopy` | phase 6 item 5: a template of prebuilt keys/hashes copied per call, then values written by slot index |
 | `SizingBench.presizedDirectFill` vs `templateCopyLinked` | the **map** control. `presizedDirectFill` is the production shape — a fresh map sized so it never rehashes, filled once, no template. `templateCopyLinked` clones a template map, which nobody does, so it is secondary. Both pay `Key.hashCode()` per entry where the holder pays one cached `long`, so neither is a fair "template" comparison against `templateCopy` |
 | `SizingBench.templateCopyWithDistinctKeys` | the template holds its own `Key` instances, so the fill must not consult a key cache. Tracks `templateCopy` if identity is structural |
+| `SizingBench.templateCopyWithBuild` | the amortisation question: build the template inside the op, so `templateCopyWithBuild − templateCopy` is the one-time build cost and `B / ( putScan − templateCopy )` is the call count at which caching pays |
 | `SizingBench.putBlindOnly` / `putScanOnly` / `resetOnly` / `setValueAtOnly` | the per-put probe — **tried, and retired**: one-op cells cannot resolve sub-ns work because the fixed per-op cost is larger than the difference. Moved to `Scope.Thread` scratch 2026-11-29 and the delta barely moved (13.98 vs 6.58 at n=13), so the shared field was a contributing cause, not the cause. Kept for the `resetOnly` floor and the negative result |
 | `FootprintBench` holder / linked / regular / chm | bytes per struct, which gates defaulting small structs to `TYPE_KV` |
 | `DeleteBench.removeBound` vs `removeWrapped` | the cost this design *adds*: compaction. Sizes × delete index 1 / 13 / 50 |
@@ -211,7 +212,18 @@ One clean result fell out: `putBlindOnPooled` at n=0/1 (6.3 / 13.7) beats `putBl
 
 **The `*Only` cells do not work.** `putBlindOnly − resetOnly` ≈ 7 ns for three stores, while `setValueAtOnly` is 1.65 *total*. The fixed per-op cost dominates anything under ~5 ns, so a one-op cell cannot resolve sub-ns differences. **Retired — do not quote as per-put costs.** A methodology limit, not a finding about the holder.
 
-**The toggle result is WITHDRAWN (2026-11-29).** `putBlindOnPooled` (426.2) vs `putBlindPooledNoToggle` (417.2) at n=50 was read as ~2%, ≈0.18 ns/put. **Both cells mutated one `pooled` holder on the `@State( Scope.Benchmark )` instance**, so every `reset`, `ensureCapacity` and append was a store into memory other fork threads were reading — and the delta the pair was read against is smaller than that contention. **The toggle's cost is unmeasured.** Both cells now own a holder from `@State( Scope.Thread )` scratch; a single-sample smoke gave 119.7 vs 108.2 at n=13, which is noise. Re-run before quoting anything. What survives is capture 1's narrowing (426 vs 693) confirming the original measured 1 blind then 49 scanning.
+**The toggle result, measured cleanly (2026-11-29, `toggle-rebuilt.txt`).** `-f 2 -wi 3 -i 5`, 500 ms, each cell owning its own `@State( Scope.Thread )` holder:
+
+| n | toggle | no toggle | delta |
+| ---: | ---: | ---: | ---: |
+| 0 | 6.32 | 6.36 | 0 |
+| 4 | 37.66 | 37.13 | noise |
+| 13 | 111.77 | 110.92 | noise |
+| 50 | 451.99 ± 29.8 | 419.42 ± 9.3 | **+32.6 ns ≈ +0.65 ns/put** |
+
+**Superseded — this run overstated the cost.** A third run in the combined grid (`round2-grid.txt`, n=50: **425.9 ± 7.5** toggle vs **423.1 ± 15.0** no toggle, **+2.8 ns ≈ +0.06 ns/put**) puts the delta inside the overlapping error bars. Run 2's ±29.8 bar never excluded zero. **Three runs, three answers: +0.18, +0.65, +0.06 ns/put.** The honest reading is that the toggle is **below ~0.7 ns/put and has never reproduced as a consistent figure** — it is within noise of free, not 7.8% of the fill. Below n≈13 it measures as zero on every run because the branch is not what those fills spend time on.
+
+The current conclusion lives in `kv-phase-6-putBlind.md` → *The toggle*; this repo carries the raw numbers.
 ### JDK 25 vs 27, same host, same hardware (`jdk25-grid.txt` / `jdk27-grid.txt`, 2026-11-29)
 
 `-f 2 -wi 3 -i 5`, 500 ms iterations, AverageTime, ns/op. **25.0.5.1+2** vs **27.0.1.0.2+1**, both Temurin, both reporting `UseAVX=3`/`MaxVectorSize=64`/`UseSuperWord=true` so the arms are comparable. Rebuilt cells (`Scratch`, `presizedDirectFill`) — this is **not** comparable to capture 1 above, which used the broken `Scope.Benchmark` state.

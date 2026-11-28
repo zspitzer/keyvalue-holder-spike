@@ -41,7 +41,6 @@ public class SizingBench {
 	int occupancy;
 
 	KeyValueArrHashed bound;
-	KeyValueArrHashed pooled;
 	// The instance the scope stored, and a different instance carrying the same h64
 	Key[] sameKeys;
 	Key[] otherKeys;
@@ -49,6 +48,8 @@ public class SizingBench {
 	// Phase 6 item 5: the per-site template, built once per trial the way a UDFProperties builds one per function.
 	Object[] templateData;
 	long[] templateHashes;
+	/** Built once per trial: the two get cells measure lookups only, never construction. */
+	KeyValueArrHashed tpl;
 	LinkedHashMap<Key, Object> linkedTemplate;
 
 	/**
@@ -63,7 +64,7 @@ public class SizingBench {
 		KeyValueArrHashed pre;
 		KeyValueArrHashed pooledNoToggle;
 		KeyValueArrHashed pooledToggled;
-
+		KeyValueArrHashed pooled;
 		int cursor;
 
 		/**
@@ -76,6 +77,7 @@ public class SizingBench {
 			pre.putBlind( b.sameKeys[ 0 ], 0 );
 			pooledNoToggle = b.newHolder( 16 );
 			pooledToggled = b.newHolder( 16 );
+			pooled = b.newHolder( 16 );
 		}
 	}
 
@@ -94,15 +96,16 @@ public class SizingBench {
 		bound = new KeyValueArrHashed( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) bound.put( sameKeys[ i ], i + 1 );
 		bound.bind();
-		// Scratch holders are set up in {@link Scratch#setup}, once per thread, so the cells that mutate one never
-		// share it across a fork's threads. `pooled` is mutated by neither of the cells that now own a copy of it.
-		pooled = newHolder( 16 );
+		// every mutated holder now lives on {@link Scratch}: {@code pooled}, the two toggle holders and {@code pre}
 		// A template is keys and hashes only, with a LinkedHashMap twin so the pair says whether the win is the
 		// holder's or the template idea's.
 		KeyValueArrHashed t = new KeyValueArrHashed( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) t.putBlind( sameKeys[ i ], null );
 		templateData = t.templateData();
 		templateHashes = t.templateHashes();
+		KeyValueArrHashed fromTpl = KeyValueArrHashed.fromTemplate( templateData, templateHashes );
+		for ( int i = 0; i < occupancy; i++ ) fromTpl.setValueAt( i, i + 1 );
+		tpl = fromTpl;
 		linkedTemplate = new LinkedHashMap<Key, Object>( Math.max( occupancy, 1 ) );
 		for ( int i = 0; i < occupancy; i++ ) linkedTemplate.put( sameKeys[ i ], null );
 	}
@@ -167,7 +170,8 @@ public class SizingBench {
 
 	/** {@code reset()} on a warm holder, then refill. It clears in place, so no arrays are reallocated. The refill is inside the op, so both cells pay it. */
 	@Benchmark
-	public void resetThenFill( Blackhole bh ) {
+	public void resetThenFill( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed pooled = s.pooled;
 		pooled.reset();
 		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
 		bh.consume( pooled );
@@ -266,8 +270,26 @@ public class SizingBench {
 	 */
 	@Benchmark
 	public void templateCopy( Blackhole bh ) {
-		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
-		a.fromTemplate( templateData, templateHashes );
+		KeyValueArrHashed a = KeyValueArrHashed.fromTemplate( templateData, templateHashes );
+		for ( int i = 0; i < occupancy; i++ ) a.setValueAt( i, i + 1 );
+		bh.consume( a );
+	}
+
+	/**
+	 * Item 5's amortisation question: what a template costs to build, measured honestly. {@link #templateCopy} builds its
+	 * template in {@code @Setup}, so it shows the steady state and never the payback point — this cell derives the
+	 * template from the keys inside the op, then copies once.
+	 * <p>
+	 * Subtract {@code templateCopy} from this to get the one-time build cost <b>B</b>; {@code B / ( putScan - templateCopy )}
+	 * is the call count <b>K</b> at which a template pays for itself. Below K calls, build on demand and do not cache;
+	 * above it, cache on the {@code UDFProperties} and reuse. That decision is per UDF and this is the cell that answers it.
+	 */
+	@Benchmark
+	public void templateCopyWithBuild( Blackhole bh ) {
+		// the declaration order a compiled page's static Key[] already gives, so only the hash pass is new work
+		KeyValueArrHashed t = new KeyValueArrHashed( occupancy );
+		for ( int i = 0; i < occupancy; i++ ) t.putBlind( sameKeys[ i ], null );
+		KeyValueArrHashed a = KeyValueArrHashed.fromTemplate( t.templateData(), t.templateHashes() );
 		for ( int i = 0; i < occupancy; i++ ) a.setValueAt( i, i + 1 );
 		bh.consume( a );
 	}
@@ -347,17 +369,38 @@ public class SizingBench {
 	// ---- item 5's unmeasured claims ----
 
 	/**
-	 * The same template copy against a key cache that has evicted: {@code otherKeys} are distinct instances carrying
-	 * the same {@code h64}. The template holds the instances it was built from, so the fill must not consult the
-	 * cache at all — if this cell tracks {@link #templateCopy}, the identity advantage is structural; if it drifts
-	 * towards {@link #putScan}, the fill is resolving keys and something is wrong with the model.
+	 * The identity claim, measured as a read rather than pretended as a write. The old version of this cell stored
+	 * {@code otherKeys[ i ]} into the *value* slot, which tested nothing about key resolution.
+	 *
+	 * Both cells build the holder with {@code fromTemplate}, so both hold the template's own {@code Key} instances. The
+	 * only difference is the instance handed to {@code get}: {@code sameKeys[ i ]} is the one the holder stores, so
+	 * {@code Key.equals} short-circuits on identity (tier 1); {@code otherKeys[ i ]} is a different instance carrying
+	 * the same {@code h64}, so the scan hits on the hash and then does a real {@code equals} (tier 2). If a template
+	 * restores tier-1 matching under cache pressure, the distinct-instance arm is the one that pays, and it should not
+	 * pay more than it would without a template.
 	 */
 	@Benchmark
-	public void templateCopyWithDistinctKeys( Blackhole bh ) {
-		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
-		a.fromTemplate( templateData, templateHashes );
-		for ( int i = 0; i < occupancy; i++ ) a.setValueAt( i, otherKeys[ i ] );
-		bh.consume( a );
+	public Object templateGetSameInstance( Blackhole bh ) {
+		KeyValueArrHashed a = tpl;
+		Object v = null;
+		for ( int i = 0; i < occupancy; i++ ) {
+			v = a.get( sameKeys[ i ] );
+			// consume inside the loop: without it C2 drops all but the last read and the cell measures nothing
+			bh.consume( v );
+		}
+		return v;
+	}
+
+	/** The same reads against a distinct instance with the same {@code h64} - a key cache that has evicted. */
+	@Benchmark
+	public Object templateGetDistinctInstance( Blackhole bh ) {
+		KeyValueArrHashed a = tpl;
+		Object v = null;
+		for ( int i = 0; i < occupancy; i++ ) {
+			v = a.get( otherKeys[ i ] );
+			bh.consume( v );
+		}
+		return v;
 	}
 
 	// ---- item 1 on the ordered shape: NOT MEASURED HERE, and cannot be ----
@@ -387,12 +430,28 @@ public class SizingBench {
 		bh.consume( a );
 	}
 
-	/** Borrow from the pool and raise capacity through {@code ensureCapacity}, the path a recycled scope takes on a bigger hint. */
+	/**
+	 * Borrow from the pool and raise capacity through {@code ensureCapacity}, the path a recycled scope takes on a bigger
+	 * hint.
+	 *
+	 * The capacity-1 holder is constructed inside the method, so the resize happens on every invocation. There is no
+	 * `@Setup( Level.Invocation )` rebuilding it: that was tried and JMH rejected it as a `@State` dependency cycle
+	 * (`Scratch.setup( SizingBench )` plus a setup taking `Scratch`). The trade is that the `new` is inside the
+	 * measurement — {@code constructEmpty} prices it, so the resize is what the delta against that shows.
+	 *
+	 * It used to share the 16-slot {@code pooled} holder, whose arrays were already ≥ occupancy after the first
+	 * invocation. {@code reset()} does not shrink and {@code ensureCapacity} returns early when the capacity already
+	 * fits, so the cell measured {@code reset + fill} and called it growth for every op after the first.
+	 */
 	@Benchmark
 	public void ensureCapacityOnPooled( Blackhole bh ) {
-		pooled.reset();
+		// built inside the op because it is the only way to guarantee the holder is small when ensureCapacity runs;
+		// a `reset()` cannot shrink, so a cached holder grows once and the cell becomes a no-op. `constructEmpty`
+		// prices the `new` this pays, so the resize is what the delta against it shows.
+		KeyValueArrHashed pooled = new KeyValueArrHashed( 1 );
 		pooled.ensureCapacity( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
 		bh.consume( pooled );
 	}
+
 }

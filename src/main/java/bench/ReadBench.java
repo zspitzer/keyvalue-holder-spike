@@ -38,8 +38,17 @@ public class ReadBench {
 	Key[] lookupKeys;
 	// The write key the read-heavy cells punch, built once so construction is never measured
 	static final Key K1 = new Key( "k1" );
-	// plain field, racy increment: it only picks a lookup key, and any race lands on a valid index
-	int cursor;
+	/**
+	 * The lookup cursor, per thread. It only picks a key, so a race on it would be harmless — but a field on the
+	 * benchmark instance is read through JMH's synchronized wrapper, so `cursor++` costs a monitor enter/exit and the
+	 * 16-thread cells contend on it. That was ~10 ns of the get itself, and far more under `@Threads( 16 )`, where the
+	 * cells measuring contention were measuring the cursor. See kv-phase-6 register 22.
+	 */
+	@State( org.openjdk.jmh.annotations.Scope.Thread )
+	public static class Cursor {
+
+		int i;
+	}
 
 	@Setup( org.openjdk.jmh.annotations.Level.Trial )
 	public void fill() {
@@ -64,49 +73,49 @@ public class ReadBench {
 		for ( int i = 0; i < size; i++ ) lookupKeys[ i ] = new Key( "k" + ( i + 1 ) );
 	}
 
-	private Key key() {
-		return lookupKeys[ ( cursor++ & 0x7fffffff ) % size ];
+	private Key key( Cursor c ) {
+		return lookupKeys[ ( c.i++ & 0x7fffffff ) % size ];
 	}
 
 	@Benchmark
-	public Object getPlain() {
-		return plain.get( key() );
+	public Object getPlain( Cursor c ) {
+		return plain.get( key( c ) );
 	}
 
 	@Benchmark
-	public Object getBound() {
-		return bound.get( key() );
+	public Object getBound( Cursor c ) {
+		return bound.get( key( c ) );
 	}
 
 	@Benchmark
-	public Object getWrapped() {
-		return wrapped.get( key() );
+	public Object getWrapped( Cursor c ) {
+		return wrapped.get( key( c ) );
 	}
 
 	/** The {@code LocalImpl} shape today: synchronized {@code HashMap}. */
 	@Benchmark
-	public Object getRegular() {
-		return regular.get( key() );
+	public Object getRegular( Cursor c ) {
+		return regular.get( key( c ) );
 	}
 
 	/** The alternative: {@code ConcurrentHashMapNullSupport}, no wrapper. */
 	@Benchmark
-	public Object getChm() {
-		return chm.get( key() );
+	public Object getChm( Cursor c ) {
+		return chm.get( key( c ) );
 	}
 
 	@Benchmark
-	public Object getAtPlain() {
+	public Object getAtPlain( Cursor c ) {
 		return plain.getAt( 0 );
 	}
 
 	@Benchmark
-	public Object getAtBound() {
+	public Object getAtBound( Cursor c ) {
 		return bound.getAt( 0 );
 	}
 
 	@Benchmark
-	public Object getAtWrapped() {
+	public Object getAtWrapped( Cursor c ) {
 		return wrapped.getAt( 0 );
 	}
 
@@ -128,35 +137,35 @@ public class ReadBench {
 
 	/** The write path a bound scope pays per key. */
 	@Benchmark
-	public void putBound() {
-		bound.put( key(), 1 );
+	public void putBound( Cursor c ) {
+		bound.put( key( c ), 1 );
 	}
 
 	/** Interleaved read and write on one scope, 1:1 — the pessimistic blend, not real traffic. */
 	@Benchmark
-	public Object mixedPlain() {
-		Key k = key();
+	public Object mixedPlain( Cursor c ) {
+		Key k = key( c );
 		Object v = plain.get( k );
 		plain.put( k, 1 );
 		return v;
 	}
 
 	@Benchmark
-	public Object mixedBound() {
-		Key k = key();
+	public Object mixedBound( Cursor c ) {
+		Key k = key( c );
 		Object v = bound.get( k );
 		bound.put( k, 1 );
 		return v;
 	}
 
 	@Benchmark
-	public void putWrapped() {
-		wrapped.put( key(), 1 );
+	public void putWrapped( Cursor c ) {
+		wrapped.put( key( c ), 1 );
 	}
 
 	@Benchmark
-	public Object mixedWrapped() {
-		Key k = key();
+	public Object mixedWrapped( Cursor c ) {
+		Key k = key( c );
 		Object v = wrapped.get( k );
 		wrapped.put( k, 1 );
 		return v;
@@ -168,41 +177,41 @@ public class ReadBench {
 	 * pure read number rather than between read and write.
 	 */
 	@Benchmark
-	public Object readHeavyPlain() {
+	public Object readHeavyPlain( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = plain.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = plain.get( key( c ) );
 		plain.put( K1, 1 );
 		return v;
 	}
 
 	@Benchmark
-	public Object readHeavyBound() {
+	public Object readHeavyBound( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = bound.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = bound.get( key( c ) );
 		bound.put( K1, 1 );
 		return v;
 	}
 
 	@Benchmark
-	public Object readHeavyWrapped() {
+	public Object readHeavyWrapped( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key( c ) );
 		wrapped.put( K1, 1 );
 		return v;
 	}
 
 	@Benchmark
-	public Object readHeavyRegular() {
+	public Object readHeavyRegular( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = regular.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = regular.get( key( c ) );
 		regular.put( K1, 1 );
 		return v;
 	}
 
 	@Benchmark
-	public Object readHeavyChm() {
+	public Object readHeavyChm( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = chm.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = chm.get( key( c ) );
 		chm.put( K1, 1 );
 		return v;
 	}
@@ -210,43 +219,43 @@ public class ReadBench {
 	/** Same blend under 16 threads — the write bumps the epoch, so this is where validation costs show up. */
 	@Threads( 16 )
 	@Benchmark
-	public Object readHeavyBoundContended() {
+	public Object readHeavyBoundContended( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = bound.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = bound.get( key( c ) );
 		bound.put( K1, 1 );
 		return v;
 	}
 
 	@Threads( 16 )
 	@Benchmark
-	public Object readHeavyWrappedContended() {
+	public Object readHeavyWrappedContended( Cursor c ) {
 		Object v = null;
-		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key() );
+		for ( int i = 0; i < 8; i++ ) v = wrapped.get( key( c ) );
 		wrapped.put( K1, 1 );
 		return v;
 	}
 
 	@Threads( 16 )
 	@Benchmark
-	public Object getBoundContended() {
-		return bound.get( key() );
+	public Object getBoundContended( Cursor c ) {
+		return bound.get( key( c ) );
 	}
 
 	@Threads( 16 )
 	@Benchmark
-	public void putBoundContended() {
-		bound.put( key(), 1 );
+	public void putBoundContended( Cursor c ) {
+		bound.put( key( c ), 1 );
 	}
 
 	@Threads( 16 )
 	@Benchmark
-	public void putWrappedContended() {
-		wrapped.put( key(), 1 );
+	public void putWrappedContended( Cursor c ) {
+		wrapped.put( key( c ), 1 );
 	}
 
 	@Threads( 16 )
 	@Benchmark
-	public Object getWrappedContended() {
-		return wrapped.get( key() );
+	public Object getWrappedContended( Cursor c ) {
+		return wrapped.get( key( c ) );
 	}
 }

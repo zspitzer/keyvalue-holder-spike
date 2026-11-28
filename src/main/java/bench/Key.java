@@ -18,7 +18,10 @@ public final class Key {
 	public Key( String key ) {
 		this.key = key;
 		this.upper = key.toUpperCase();
-		this.h64 = createHash64( key );
+		// KeyImpl hashes ucKey, not the raw key: CFML keys are case-insensitive, so "cgi" and "CGI" must produce
+		// the same h64. Hashing the raw string made them distinct keys in the model and the same key in Lucee, which
+		// is a fidelity bug for exactly the mixed-case population (`http_host`, `CGI`) phase 6 depends on.
+		this.h64 = createHash64( this.upper );
 	}
 
 	private static final long[] createLookupTable() {

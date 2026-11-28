@@ -359,4 +359,85 @@ public final class KeyValueStress {
 			r.r1 = bad == 0 ? last : "stale " + bad;
 		}
 	}
+
+	// ---- blind append vs publish (phase 6 item 1) ----
+	//
+	// Needed regardless of phase 6: the shipped `put` takes the same unpublished append path, so the shape already
+	// exists. What phase 6 changes is the frequency, and that the writer no longer reads the slot it writes.
+	//
+	// The risk is the publish window. A writer sees `published == false`, appends to `hashes[n]` / `data[2n]` /
+	// `data[2n+1]` / `count = n+1` while another thread runs `publish()` (release fence, then `published = true`).
+	// On x86 that looks benign; on ARM those stores can be observed out of order relative to the publisher's release,
+	// so a *half-written* pair can land in a holder a reader was already told was safe. x86 will never show it —
+	// this arm exists for the `ubuntu-arm` runner.
+
+	@JCStressTest
+	@Description( "blind append racing publish: a reader that sees the published flag must never see the appended pair half-written" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "before the append is visible" )
+	@Outcome( id = "B", expect = ACCEPTABLE, desc = "after the append" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "key slot visible with a null value" )
+	@Outcome( id = "A", expect = FORBIDDEN, desc = "stale value under a key that was rewritten" )
+	@Outcome( id = "err", expect = FORBIDDEN, desc = "a read threw" )
+	@State
+	public static class BlindAppendVsPublish {
+
+		final KeyValueArrHashed a = new KeyValueArrHashed( 16 );
+
+		{ a.put( new Key( "k1" ), "A" ); }
+
+		@Actor
+		public void appender() {
+			a.putBlind( new Key( "k2" ), "B" );
+		}
+
+		@Actor
+		public void publisher() {
+			a.bind();
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			Object k2 = code( a.get( new Key( "k2" ) ) );
+			Object k1 = code( a.get( new Key( "k1" ) ) );
+			r.r1 = k2;
+			if ( "null".equals( k1 ) || "null".equals( k2 ) ) r.r1 = "null";
+			else if ( "A".equals( k2 ) ) r.r1 = "A";
+		}
+	}
+
+
+	// The same window, read the other way round: the reader first observes that the holder is published, then reads.
+	// That is the assertion that matters — "if the scope escaped, the pair it contains must be whole". A stale-but-whole
+	// value is fine; a visible key with a null or absent value is not.
+	//
+	// Expected to be invisible on x86 (stores are not reordered) and the reason the ARM job exists.
+	@JCStressTest
+	@Description( "publish observed, then read: a pair seen after the flag must never be half-written" )
+	@Outcome( id = "sealed", expect = ACCEPTABLE, desc = "published and k1 whole" )
+	@Outcome( id = "unpublished", expect = ACCEPTABLE, desc = "read before the flag was visible" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "published with a visible key but a null value" )
+	@Outcome( id = "absent", expect = FORBIDDEN, desc = "published with a key the writer already stored missing" )
+	@State
+	public static class PublishThenRead {
+
+		final KeyValueArrHashed a = new KeyValueArrHashed( 8 );
+
+		@Actor
+		public void writer() {
+			a.putBlind( new Key( "k1" ), "v1" );
+			a.bind();
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			if ( !a.isBound() ) {
+				r.r1 = "unpublished";
+				return;
+			}
+			Object v = code( a.get( new Key( "k1" ) ) );
+			if ( "null".equals( v ) ) r.r1 = "null";
+			else if ( "absent".equals( v ) ) r.r1 = "absent";
+			else r.r1 = "sealed";
+		}
+	}
 }
