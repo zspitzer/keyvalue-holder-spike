@@ -36,6 +36,8 @@ MODE="${1:-quick}"
 JAR="${JAR:-target/benchmarks.jar}"
 SWEEP="${SWEEP:-0,4,6,8,10,12,13,50}"
 CELLS='SizingBench.(putScan|putBlind|templateCopy|templateCopyWithBuild|presizeExact|presizedDirectFill)$'
+# Extra JVM flags for the measurement fork. The SuperWord A/B uses JVM_FLAGS="-XX:-UseSuperWord".
+JVM_FLAGS="${JVM_FLAGS:-}"
 
 if [ ! -f "$JAR" ]; then
 	echo "no $JAR - run 'mvn -B -q -DskipTests package' first" >&2
@@ -53,11 +55,16 @@ esac
 echo "# ci/jmh-grid.sh mode=$MODE"
 echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || echo '?')"
 echo "# java=$(java -version 2>&1 | head -1)"
+# The vector width and SuperWord state are what the scan actually compiled to. Without this line a
+# capture cannot be checked against another host later, and the n=50 arch difference is exactly the
+# sort of result that needs it. Printed for the HOST runs - JVM_FLAGS, not the fork's - but
+# UseSuperWord/MaxVectorSize are set host-wide by the java command line, so they match.
+echo "# vector_flags=$(java $JVM_FLAGS -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E '^( *)intx MaxVectorSize|^( *)bool UseSuperWord|^( *)intx UseAVX|^( *)intx UseSSE' | awk '{print $2 "=" $4}' | tr '\n' ' ')"
+echo "# jvm_flags=${JVM_FLAGS:-<none>}"
 echo "# sweep=$SWEEP"
 echo "# cells=$CELLS"
 echo "# forks=$F warmup=$WI x $W, measure=$I x $R"
 echo
-
-java -jar "$JAR" "$CELLS" \
+java $JVM_FLAGS -jar "$JAR" "$CELLS" \
 	-p "occupancy=$SWEEP" \
 	-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R"
