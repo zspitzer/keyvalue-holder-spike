@@ -95,22 +95,41 @@ jobs:
         run: |
           set -uo pipefail
           rc=0
+          # Two independent controls, and they fire for DIFFERENT reasons. Neither is optional.
+          #
+          # (1) EPOCH ARM - UpdateVsGet re-writes an existing key, which is the only put path that does the odd-epoch
+          # dance (putLocked: EPOCH.setOpaque e+1 -> store -> EPOCH.setRelease e+2). Dropping the reader's
+          # `h == x && x.epoch == e` check must let it see a half-written slot. This is the control that proves
+          # -Dkv.novalidate works at all.
+          #
+          # (2) PUBLICATION ARMS - BlindAppendVsPublish / PublishThenRead race putBlind + bind() against get().
+          # putBlind NEVER touches epoch (append is ELEMENT.setRelease + COUNT.setRelease, the epoch does not move),
+          # so NO_VALIDATE is structurally irrelevant to them. They are in this step because they are the arms the
+          # ARM job exists for, NOT because they validate the knob. On x86 they cannot fail at all (stores are not
+          # reordered), which is why this control is meaningful only on the arm runner.
           java -jar jcstress/target/jcstress.jar \
-            -t 'bench\.KeyValueStress\.(BlindAppendVsPublish|PublishThenRead)' \
+            -t 'bench\.KeyValueStress\.(UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete|BlindAppendVsPublish|PublishThenRead)' \
             -m "${{ inputs.mode }}" -c 4 \
             -jvmArgs '-XX:+UnlockDiagnosticVMOptions -Dkv.novalidate=true' \
             -r results/novalidate 2>&1 \
             | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a novalidate.txt || rc=$?
           # Grep the transcript, not the exit code. jcstress can exit 0 with a FORBIDDEN outcome recorded.
           if ! grep -qE 'FORBIDDEN' novalidate.txt; then
-            echo "::error::negative control did not fire - with epoch validation disabled those arms reported no"
-            echo "::error::FORBIDDEN outcome, so they cannot see a torn read and the clean run above proves nothing"
+            echo "::error::negative control did not fire. With epoch validation disabled, UpdateVsGet /"
+            echo "::error::DeleteShiftVsPositional / IteratorPairVsDelete still reported no FORBIDDEN. Either the"
+            echo "::error::arms cannot observe a torn read on this host, or -Dkv.novalidate is not reaching the fork."
+            echo "::error::NOTE: on x86 this is EXPECTED (no store reordering) - this step is an arm-only control."
             exit 1
           fi
-          # Make sure the hit is on a reading arm and not something incidental.
-          grep -E '\[\(FAILED\)|FORBIDDEN|RESULT' novalidate.txt | grep -E 'BlindAppendVsPublish|PublishThenRead' | tee -a novalidate-summary.txt || true
-          echo "negative control fired as required (run exit code was $rc, ignore it)"
-          continue-on-error: false
+          # The hit must be on an EPOCH arm, not on the publication arms. A FORBIDDEN on BlindAppendVsPublish
+          # alone would mean the two mechanisms got conflated and the control proves nothing.
+          if ! grep -E 'FORBIDDEN' novalidate.txt | grep -qE 'UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete'; then
+            echo "::error::a FORBIDDEN outcome appeared, but not on an epoch arm - the control did not exercise"
+            echo "::error::the epoch re-validation path, so it does not prove the knob works"
+            exit 1
+          fi
+          grep -E 'FORBIDDEN|RESULT' novalidate.txt | tee -a novalidate-summary.txt || true
+          echo "negative control fired on an epoch arm as required (run exit code was $rc, ignore it)"
 
       - name: jmh smoke (shape only, not numbers)
         run: |
