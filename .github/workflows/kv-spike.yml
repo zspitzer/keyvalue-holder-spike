@@ -60,11 +60,13 @@ jobs:
           rc=0
           # -jvmArgs disables the flag matrix. Without it jcstress plans hundreds of configs per test and the job
           # never finishes. One config, repeated, so a rare reordering gets more chances.
-          # -c 4 pins to the runner's cores so the figures mean something.
+          # Do NOT pass -c. ubuntu-24.04-arm has 2 cores, not 4: asking for 4 makes jcstress print usage and
+          # exit non-zero before running a single test, which looks exactly like "the arms found nothing".
+          # Let jcstress take what the runner has and record nproc in the machine step.
           for i in $(seq 1 "${{ inputs.repeat }}"); do
             echo "=== iteration $i" | tee -a jcstress.txt
             java -jar jcstress/target/jcstress.jar \
-              -m "${{ inputs.mode }}" -c 4 \
+              -m "${{ inputs.mode }}" \
               -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
               -r "results/$i" 2>&1 \
               | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
@@ -110,7 +112,7 @@ jobs:
           # reordered), which is why this control is meaningful only on the arm runner.
           java -jar jcstress/target/jcstress.jar \
             -t 'bench\.KeyValueStress\.(UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete|BlindAppendVsPublish|PublishThenRead)' \
-            -m "${{ inputs.mode }}" -c 4 \
+            -m "${{ inputs.mode }}" \
             -jvmArgs '-XX:+UnlockDiagnosticVMOptions -Dkv.novalidate=true' \
             -r results/novalidate 2>&1 \
             | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a novalidate.txt || rc=$?
@@ -185,7 +187,7 @@ jobs:
           for i in $(seq 1 "${{ inputs.repeat }}"); do
             echo "=== iteration $i" | tee -a jcstress.txt
             java -jar jcstress/target/jcstress.jar \
-              -m "${{ inputs.mode }}" -c 4 \
+              -m "${{ inputs.mode }}" \
               -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
               -r "results/$i" 2>&1 \
               | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
