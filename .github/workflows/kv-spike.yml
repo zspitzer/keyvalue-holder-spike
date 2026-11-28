@@ -66,6 +66,7 @@ jobs:
           for i in $(seq 1 "${{ inputs.repeat }}"); do
             echo "=== iteration $i" | tee -a jcstress.txt
             java -jar jcstress/target/jcstress.jar \
+              -v \
               -m "${{ inputs.mode }}" \
               -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
               -r "results/$i" 2>&1 \
@@ -194,6 +195,7 @@ jobs:
           for i in $(seq 1 "${{ inputs.repeat }}"); do
             echo "=== iteration $i" | tee -a jcstress.txt
             java -jar jcstress/target/jcstress.jar \
+              -v \
               -m "${{ inputs.mode }}" \
               -jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
               -r "results/$i" 2>&1 \
