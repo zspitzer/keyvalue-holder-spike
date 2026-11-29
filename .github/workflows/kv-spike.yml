@@ -192,7 +192,7 @@ jobs:
           # not a decision.
           TAG="${{ inputs.tag }}"
           TAG="${TAG:-ci-${{ inputs.gate }}}"
-          SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          TAG="$TAG" SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
       - name: profile the scan (why does putScan degrade with n)
@@ -407,7 +407,7 @@ jobs:
           # not a decision.
           TAG="${{ inputs.tag }}"
           TAG="${TAG:-ci-${{ inputs.gate }}}"
-          SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          TAG="$TAG" SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
 
