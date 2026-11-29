@@ -45,6 +45,36 @@ The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike:
 | `SizingBench.putBlindOnly` / `putScanOnly` / `resetOnly` / `setValueAtOnly` | the per-put probe — **tried, and retired**: one-op cells cannot resolve sub-ns work because the fixed per-op cost is larger than the difference. Moved to `Scope.Thread` scratch 2026-11-29 and the delta barely moved (13.98 vs 6.58 at n=13), so the shared field was a contributing cause, not the cause. Kept for the `resetOnly` floor and the negative result |
 | `FootprintBench` holder / linked / regular / chm | bytes per struct, which gates defaulting small structs to `TYPE_KV` |
 | `DeleteBench.removeBound` vs `removeWrapped` | the cost this design *adds*: compaction. Sizes × delete index 1 / 13 / 50 |
+
+> ## ⚠ The sizing cells hand-mirror a formula that lives in Lucee, and nothing checks it
+>
+> `SizingBench.shippedCapacity()` copies `ArgumentImpl.java:95`:
+>
+> ```java
+> Math.max( ARGUMENT_MIN_CAPACITY /* 8 */, Integer.highestOneBit( sizeHint + 7 ) << 1 )
+> ```
+>
+> with `lucee.scope.arguments.capacity` (default 16) standing in for a `-1` hint. **This is a copy. If Lucee changes the rule,
+> the cells keep measuring the old one and the numbers stay plausible.** It has already happened once: before 2026-11-29 every
+> presize and pooled cell sized to the *pair count* (`new KeyValueArrHashed( occupancy )`), which no shipped site does. The
+> "exact sizing ties with the scan" conclusion was built on it and had to be withdrawn.
+>
+> **Deliberately not pinned by a test.** Drift here is expected — changing the sizing implementation is the whole point of the
+> phase. What must not happen is drift that goes unnoticed. So: **record the capacities a capture actually used**, put them next
+> to the numbers, and re-read them whenever `ArgumentImpl` changes. A capacity appearing next to a figure is the provenance;
+> a figure without one is a number whose formula nobody can reconstruct.
+>
+> | hint | slots today | who asks for it |
+> | ---: | ---: | --- |
+> | `-1` | 16 | `new ArgumentImpl()`, nobody knows the signature |
+> | `0` | **8** | `function getZac() {}` — a zero-parameter call still allocates 8 slots |
+> | `4` | 16 | |
+> | `13` | **32** | Wheels' median |
+> | `50` | **64** | Preside's ceiling |
+>
+> `emptyArgScopeShipped` vs `emptyArgScopeLazy` is the one pair that exists *because* of this table: `getZac()` pays for 8 slots
+> it never fills, on a pool miss only.
+
 Sizes are chosen from the census: Wheels clusters at 13-15 args, Preside goes up to 50. The 30-50 axis is the threshold question — whether a concurrent linear scan costs more than the monitor it removes.
 
 ## Commands
@@ -139,10 +169,11 @@ That contradicts the **~72%** cost of `-XX:-UseSuperWord` the phase 6 spec carri
 
 ### Order of operations
 
-1. `verify.bat` — 11/11, or the numbers are on a broken invariant.
+1. `verify.bat` — 15/15, or the numbers are on a broken invariant.
 2. `bench.Machine` — record the vector line.
 3. JIT log — confirm the payload is C2 and stays there.
 4. The cells, piped to `test-output/<tag>.txt`, exit code checked (`set -o pipefail`; don't mask JMH's RC through `tail`).
+5. **The capacities the sizing cells used** — `shippedCapacity( hint )` for every `occupancy` in the `-p` list, pasted into the capture next to the numbers. See the box in [Cells](#cells). A capture of `presizeShipped`/`putBlindShipped`/`emptyArgScope*` without this cannot be re-read once `ArgumentImpl` changes, which is the exact mistake the 2026-11-29 correction is about.
 
 ## Process notes
 
@@ -162,6 +193,11 @@ That contradicts the **~72%** cost of `-XX:-UseSuperWord` the phase 6 spec carri
 | `DeleteThenKeysArbiter` | key order other than `k1,k3` after a delete races a positional read |
 | `IteratorPairVsDelete` | a shifted key paired with an unshifted value — `getAtPair` must read both slots inside one epoch window |
 | `ResetVsGet` | a null value under a count that still advertises it. **Currently observed** at 0.19-3.13% on x86, which is the unguarded `reset()` on a published holder: the guard lives in `ScopeFactory.recycle`'s `isBind()`, not in `reset()` |
+| `ConvertVsPut` | a write racing a conversion **being dropped**. `putLocked` returns on `x.map != null` without writing; the arm's assertion is an `@Arbiter` so it only judges the settled state |
+
+**The gap: a walk, not a read.** `IteratorPairVsDelete` does one `getAtPair( 1 )` against a delete, which proves a *single* slot is read inside one epoch window. Phase 5's Verification asks for something else — a **`for-in` over a holder while another thread `structDelete`s**, where the reader steps slot to slot and compaction shifts the pairs underneath it. That is step-to-step consistency across a walk, and **no arm here covers it**. Neither does `BlindAppendVsPublish`, which races an append against `publish()`.
+
+**Any new arm needs a runner with at least as many cores as it has `@Actor`s.** Short of threads, jcstress prints `N actors: No scheduling is possible, these tests would not run` and **exits clean** — so a dropped arm and a clean arm look identical. Every run before 2026-11-29 silently skipped `BlindAppendVsPublish` (3 actors) on a 2-core runner. `ci/jcstress.sh` asserts the arm count for this reason; keep that check when adding one.
 
 ARM runs go on GitHub's `ubuntu-24.04-arm` and `ubuntu-24.04` runners, the same way `zspitzer/deque-arm-jcstress` (run `41080930161`) did. x86 never reorders stores, so a fence bug is only visible on ARM — per the LDEV-6811 lesson (`runtime/concurrency/LDEV-6811-arrayimpl-deque-port.md:174`): a new writer goes into the model and gets an ARM run before it goes into Lucee.
 
@@ -198,6 +234,13 @@ ns/op, average time. Every cell builds the holder and runs an n-iteration fill *
 2. **~8 ns per blind append does not make sense — answered.** It is not a per-put figure: it is *end-to-end cost divided by n*, which includes construction (11.4 ns at n=0) and a fixed per-op overhead bigger than the work at low n. `putScan` vs `putBlind` at the same n is the valid comparison, and it already says 0 at n=1, −4.5% at n=4, −14% at n=13, −38% at n=50. The `*Only` probe was built to separate them and could not — see below.
 
 One clean result fell out: `putBlindOnPooled` at n=0/1 (6.3 / 13.7) beats `putBlind` (11.4 / 18.5) — `reset()` beating `new`, which is the pool win on its own.
+
+### What changed in Lucee under this model (2026-11-29)
+
+Two commits landed on `LDEV-7005-bindable-scopes` after the model was last checked against it. Neither changes a cell, both change what the model is standing in for:
+
+- **`ea6533ff06` — an ordered map keeps order through an empty bind.** `MapBackend.sync()` now guards `if ( !ordered && map.isEmpty() )`, so an **ordered** map always reaches `Collections.synchronizedMap`. Before it, an empty ordered scope binding for the first time took the concurrent-map branch and silently lost its type. The model's `MapArr.LINKED` shape was already the wrapped form, so the cells were measuring the *correct* arm while production was not. **The monitor is kept deliberately** — removing it is the linked-holder bind, phase 7 §4, with its own A/B.
+- **`KeyValueHolder.java:401` still drops a write** that races a conversion. The model is fixed and `ConvertVsPut` is `[OK]`; core is not. Do not read the model's clean arm as evidence about Lucee.
 
 ### Per-put isolation (`putonly2.txt`, 2026-11-28, `-p occupancy=0,13,50 -f 2 -wi 3 -i 3`)
 

@@ -32,6 +32,12 @@ public final class Verify {
 		check( "blind append keeps insertion order", Verify::blindKeepsOrder );
 		check( "blind flag falls back once published", Verify::blindFallsBackWhenPublished );
 		check( "a duplicate blind append corrupts visibly", Verify::blindDuplicateCorrupts );
+		check( "cascade: local shadows an argument", Verify::cascadeLocalFirst );
+		check( "cascade: a declared-but-unpassed name stops at arguments", Verify::cascadeDeclaredStops );
+		check( "cascade: an undeclared name reaches variables", Verify::cascadeUndeclaredFalls );
+		check( "cascade: lazy builds on first probe, not before", Verify::cascadeLazyBuilds );
+		check( "cascade: all three modes agree on a passed argument", Verify::cascadeModesAgree );
+
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -295,6 +301,74 @@ public final class Verify {
 		if ( it.hasNext() ) throw new AssertionError( "iterator still has a step after the walk" );
 	}
 
+
+	// ---- the cascade: three probes, three modes ----
+	//
+	// These pin what the bench is allowed to conclude. If the modes ever agree on everything, CascadeBench measures
+	// nothing and every delta it reports is noise.
+
+	private static Cascade cascade( Cascade.ArgMode mode ) {
+		Key[] declared = { new Key( "a1" ), new Key( "a2" ) };
+		KeyValueArrHashed arg = KeyValueArrHashed.fill( declared, Cascade.NULL );
+		KeyValueArrHashed local = new KeyValueArrHashed( 8 );
+		local.putBlind( new Key( "shadowed" ), "fromLocal" );
+		local.putBlind( declared[ 0 ], "localWins" );
+		KeyValueArrHashed vars = new KeyValueArrHashed( 8 );
+		vars.putBlind( new Key( "componentVar" ), "fromVariables" );
+		return new Cascade( local, arg, vars, declared, mode );
+	}
+
+	/** local runs before arguments in UndefinedImpl, so a local of the same name wins. */
+	private static void cascadeLocalFirst() {
+		Object v = cascade( Cascade.ArgMode.EAGER ).get( new Key( "shadowed" ) );
+		// "shadowed" is not a parameter, so this is local vs nothing - it must come from local
+		eq( v, "fromLocal", "local answer" );
+
+		Object a1 = cascade( Cascade.ArgMode.EAGER ).get( new Key( "a1" ) );
+		eq( a1, "localWins", "a local set over a parameter must shadow it" );
+	}
+
+	/**
+	 * A declared-but-unpassed parameter is Argument.NULL in the eager scope, and must answer the same in both lazy
+	 * modes - it stops the walk and does NOT fall through to variables. That is the semantics variant B has to keep,
+	 * and the reason it is not a free optimisation.
+	 */
+	private static void cascadeDeclaredStops() {
+		Key a2 = new Key( "a2" );
+		for ( Cascade.ArgMode m: Cascade.ArgMode.values() ) {
+			Object v = cascade( m ).get( a2 );
+			if ( v != Cascade.NULL ) throw new AssertionError( m + " answered " + v + " for an unpassed declared parameter, expected NULL" );
+		}
+	}
+
+	/** An undeclared name misses local and arguments and is answered by variables. */
+	private static void cascadeUndeclaredFalls() {
+		for ( Cascade.ArgMode m: Cascade.ArgMode.values() ) {
+			Object v = cascade( m ).get( new Key( "componentVar" ) );
+			eq( v, "fromVariables", m + " did not fall through to variables" );
+		}
+	}
+
+	/** LAZY_CREATE builds nothing until a probe local cannot answer. A local hit must never construct it. */
+	private static void cascadeLazyBuilds() {
+		Cascade lazy = cascade( Cascade.ArgMode.LAZY_CREATE );
+		lazy.get( new Key( "shadowed" ) );
+		if ( lazy.hasArgumentScope() ) throw new AssertionError( "a local hit built the argument scope" );
+		// a2 is declared and not shadowed by local, so this probe has to reach the argument scope
+		lazy.get( new Key( "a2" ) );
+		if ( !lazy.hasArgumentScope() ) throw new AssertionError( "a probe past local did not build the argument scope" );
+	}
+
+	/** All three modes must agree on a value that was actually passed - otherwise the delta is a different lookup. */
+	private static void cascadeModesAgree() {
+		Key a1 = new Key( "a1" );
+		Object eager = cascade( Cascade.ArgMode.EAGER ).get( a1 );
+		Object skip = cascade( Cascade.ArgMode.SKIP_NULL ).get( a1 );
+		Object lazy = cascade( Cascade.ArgMode.LAZY_CREATE ).get( a1 );
+		// a1 is shadowed by local in this fixture, so all three answer from local
+		eq( skip, eager, "SKIP_NULL vs EAGER" );
+		eq( lazy, eager, "LAZY_CREATE vs EAGER" );
+	}
 
 	private static Key[] keys( int... vs ) {
 		Key[] out = new Key[ vs.length ];

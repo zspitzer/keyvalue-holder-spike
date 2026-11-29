@@ -158,8 +158,10 @@ jobs:
           set -euo pipefail
           # Proves the jar runs on this arch, nothing more. One param, one fork.
           java -jar target/benchmarks.jar \
-            "SizingBench.(putScan|putBlind|templateCopy)$" \
-            -p occupancy=13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
+            "SizingBench.(putScan|putBlind|templateCopy|presizeShipped|putBlindShipped|presizedDirectFillShipped|emptyArgScopeShipped|emptyArgScopeLazy)$" \
+            -p occupancy=0,13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
+          # The capacities those cells allocated, so the smoke's own numbers stay re-readable later.
+          java -cp target/benchmarks.jar bench.Capacities 0,13 | tee -a jmh-smoke.txt
 
       # A human-readable summary on the run page. Saves grepping transcripts to answer "which arms
       # ran, and did any break" - the two questions that took several greps and one wrong claim.
@@ -345,8 +347,10 @@ jobs:
         run: |
           set -euo pipefail
           java -jar target/benchmarks.jar \
-            "SizingBench.(putScan|putBlind|templateCopy)$" \
-            -p occupancy=13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
+            "SizingBench.(putScan|putBlind|templateCopy|presizeShipped|putBlindShipped|presizedDirectFillShipped|emptyArgScopeShipped|emptyArgScopeLazy)$" \
+            -p occupancy=0,13 -f 1 -wi 2 -i 3 -w 300ms -r 300ms 2>&1 | tee -a jmh-smoke.txt
+          # The capacities those cells allocated, so the smoke's own numbers stay re-readable later.
+          java -cp target/benchmarks.jar bench.Capacities 0,13 | tee -a jmh-smoke.txt
 
       # The x86 report is the CONTROL for the arm one. It is emitted here so the two can be read
       # side by side without downloading anything.

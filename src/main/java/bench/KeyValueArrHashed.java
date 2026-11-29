@@ -558,6 +558,10 @@ public final class KeyValueArrHashed {
 			d[n * 2] = key;
 			d[n * 2 + 1] = value;
 			x.count = n + 1;
+			// The unpublished append is check-then-act on `published` and `h` with no lock held, and convert()
+			// publishes a fresh holder and abandons this one. If that landed mid-append the pair went into an
+			// array nobody reads again - a silently dropped write. Re-validate: if h moved, redo on the map path.
+			if ( h != x ) return putBound( key, value, targetHash );
 			return false;
 		}
 		return putBound( key, value, targetHash );
@@ -591,6 +595,9 @@ public final class KeyValueArrHashed {
 		d[n * 2] = key;
 		d[n * 2 + 1] = value;
 		x.count = n + 1;
+		// same check-then-act hole as the scan path: convert() publishing mid-append abandons this holder, so
+		// the pair above landed somewhere unread. Fall back rather than lose the write.
+		if ( h != x ) return putBound( key, value, key.h64() );
 		return false;
 	}
 
@@ -799,6 +806,18 @@ public final class KeyValueArrHashed {
 
 	long[] templateHashes() {
 		return h.hashes.clone();
+	}
+
+	/**
+	 * A holder sized the way a shipped argument scope is sized, populated with every declared name at {@code value}.
+	 * This is what {@code defineArguments} produces for a call that passes fewer arguments than the signature
+	 * declares, and it is what {@code Cascade}'s lazy mode builds on the first probe that needs it.
+	 */
+	static KeyValueArrHashed fill( Key[] declared, Object value ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( SizingBench.shippedCapacity( declared.length ) );
+		for ( Key k : declared )
+			a.putBlind( k, value );
+		return a;
 	}
 
 	/**

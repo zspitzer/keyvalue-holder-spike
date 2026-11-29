@@ -65,6 +65,10 @@ public class SizingBench {
 		KeyValueArrHashed pooledNoToggle;
 		KeyValueArrHashed pooledToggled;
 		KeyValueArrHashed pooled;
+		/** Never filled: the borrow-and-return floor. */
+		KeyValueArrHashed poolLifo;
+		/** Filled and released each op, so the clear loop always has work. */
+		KeyValueArrHashed poolCycle;
 		int cursor;
 
 		/**
@@ -78,6 +82,9 @@ public class SizingBench {
 			pooledNoToggle = b.newHolder( 16 );
 			pooledToggled = b.newHolder( 16 );
 			pooled = b.newHolder( 16 );
+			poolLifo = b.newHolder( 16 );
+			poolLifo.reset();
+			poolCycle = b.newHolder( 16 );
 		}
 	}
 
@@ -136,6 +143,37 @@ public class SizingBench {
 
 	// ---- initial capacity ----
 
+	/**
+	 * The capacity {@code arguments} actually ships with, mirrored from {@code ArgumentImpl.java:95}:
+	 * {@code Math.max( 8, Integer.highestOneBit( hint + 7 ) << 1 )}. A 13-argument UDF gets 32 slots, 50 gets 64.
+	 * <p>
+	 * This is a mirror, not a guess: if {@code ArgumentImpl.java:95} changes, this must change with it. Every
+	 * {@code *Exact} and pooled cell in this class sizes to the pair count instead, which no shipped site does —
+	 * those cells measure a shape production never produces.
+	 */
+	static int shippedCapacity( int hint ) {
+		if ( hint < 0 ) return 16;
+		return Math.max( 8, Integer.highestOneBit( hint + 7 ) << 1 );
+	}
+
+	/** The fill at the capacity {@code arguments} really allocates, so the delta against {@link #presizeExact} is the
+	 *  slack, not a different algorithm. This is the baseline the phase 6 items should be read against. */
+	@Benchmark
+	public void presizeShipped( Blackhole bh ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( shippedCapacity( occupancy ) );
+		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
+		bh.consume( a );
+	}
+
+	/** {@link #putBlind} at the shipped capacity. The blind win was measured against exact sizing, which never
+	 *  grows; at 32 slots for 13 entries the scan still scans 13, so this is the number a landing decision wants. */
+	@Benchmark
+	public void putBlindShipped( Blackhole bh ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( shippedCapacity( occupancy ) );
+		for ( int i = 0; i < occupancy; i++ ) a.putBlind( sameKeys[ i ], i + 1 );
+		bh.consume( a );
+	}
+
 	/** Presized to the pair count the page declares: no growth, no slack. */
 	@Benchmark
 	public void presizeExact( Blackhole bh ) {
@@ -166,6 +204,26 @@ public class SizingBench {
 		bh.consume( new KeyValueArrHashed( occupancy ) );
 	}
 
+	// ---- an argument scope for a function declared with no parameters ----
+	//
+	// `function getZac() {}` passes hint 0 to getArgumentInstance, and ArgumentImpl's floor turns that into
+	// Math.max( 8, highestOneBit( 7 ) << 1 ) = 8 slots: Object[16] + long[8], about 80 bytes of arrays, for a
+	// scope that defineArguments never writes to (its loop is over funcArgs, which is empty). On a pool miss
+	// that allocation IS the whole cost of the call. On a pool hit ensureCapacity( 0 ) returns immediately and
+	// it is free, so read these two against the pool cells, not against each other alone.
+
+	/** What {@code getZac()} pays on a pool miss today: the ARGUMENT_MIN_CAPACITY floor of 8, never filled. */
+	@Benchmark
+	public void emptyArgScopeShipped( Blackhole bh ) {
+		bh.consume( new KeyValueArrHashed( shippedCapacity( 0 ) ) );
+	}
+
+	/** The same call with the floor removed: two empty arrays, growing to LAZY_FLOOR only if something is put. */
+	@Benchmark
+	public void emptyArgScopeLazy( Blackhole bh ) {
+		bh.consume( new KeyValueArrHashed( 0 ) );
+	}
+
 	// ---- pool reuse versus a fresh scope ----
 
 	/** {@code reset()} on a warm holder, then refill. It clears in place, so no arrays are reallocated. The refill is inside the op, so both cells pay it. */
@@ -175,6 +233,34 @@ public class SizingBench {
 		pooled.reset();
 		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
 		bh.consume( pooled );
+	}
+
+	/**
+	 * The return side, measured on its own: an already-empty scope goes back to the pool. This is the
+	 * {@code getZac()} cycle — {@code defineArguments} loops zero times, so the scope still holds nothing when
+	 * {@code release()} runs and its clear loop iterates zero times. What is left is the {@code ScopeFactory}
+	 * array index and the {@code release()} field writes, which is the floor for "the pool is free".
+	 */
+	@Benchmark
+	public void poolBorrowReturnEmpty( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed a = s.poolLifo;
+		// release() is reset() in the holder; count is 0 here, so the clear loop does not iterate
+		a.reset();
+		bh.consume( a );
+	}
+
+	/**
+	 * The same cycle for a scope that actually held something: reset (borrow), fill n, release (return). The delta
+	 * against {@link #poolBorrowReturnEmpty} is what {@code release()}'s clear loop costs, and it is the term that
+	 * makes a populated scope's return O(n) while an empty one's is O(1).
+	 */
+	@Benchmark
+	public void poolCycle( Scratch s, Blackhole bh ) {
+		KeyValueArrHashed a = s.poolCycle;
+		a.reset();
+		for ( int i = 0; i < occupancy; i++ ) a.put( sameKeys[ i ], i + 1 );
+		a.reset();
+		bh.consume( a );
 	}
 
 	@Benchmark
@@ -357,6 +443,19 @@ public class SizingBench {
 		for ( int i = 0; i < occupancy; i++ ) m.put( sameKeys[ i ], i + 1 );
 		bh.consume( m );
 	}
+
+	/**
+	 * The holder's shipped capacity already carries load-factor slack (13 pairs into 32 slots), so the fair map
+	 * twin is a {@code LinkedHashMap} presized to the same slot count, not to the pair count. Without this the
+	 * pair compares 13-pairs-in-32-slots against 13-pairs-in-24-buckets and reads the slack as an algorithm.
+	 */
+	@Benchmark
+	public void presizedDirectFillShipped( Blackhole bh ) {
+		LinkedHashMap<Key, Object> m = new LinkedHashMap<Key, Object>( shippedCapacity( occupancy ) );
+		for ( int i = 0; i < occupancy; i++ ) m.put( sameKeys[ i ], i + 1 );
+		bh.consume( m );
+	}
+
 
 	/** Secondary: copy a template map and overwrite the values. Answers "does a template help on a map at all", not "should we template". */
 	@Benchmark

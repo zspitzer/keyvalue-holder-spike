@@ -233,6 +233,50 @@ public final class KeyValueStress {
 		}
 	}
 
+	/**
+	 * The write side of the same boundary, and the arm that specifies what {@code KeyValueHolder.putLocked} must do.
+	 * <p>
+	 * A bound holder that converts under a racing writer has one required answer: the write is not lost. Ship's
+	 * {@code putLocked} returns true when it finds {@code x.map != null} and writes nothing, so a put that raced a
+	 * conversion is silently dropped - no exception, no log, the value simply is not there. This model writes to the
+	 * map instead, so the arm pins the correct behaviour.
+	 * <p>
+	 * It cannot FAIL against this model by construction, which is the point: it is a specification, not a
+	 * bug-catcher. Run it against a model that mirrors ship and it fails on "lost".
+	 */
+	@JCStressTest
+	@Description( "a put racing a conversion must land in the map, never be dropped: ship's putLocked returns without writing" )
+	@Outcome( id = "1", expect = ACCEPTABLE, desc = "the write landed" )
+	@Outcome( id = "lost", expect = FORBIDDEN, desc = "converted holder discarded the write" )
+	@Outcome( id = "err", expect = FORBIDDEN, desc = "map view threw" )
+	@State
+	public static class ConvertVsPut {
+
+		final KeyValueArrHashed a = of( 13 );
+
+		@Actor
+		public void converter() {
+			a.convert( true );
+		}
+
+		@Actor
+		public void writer() {
+			a.put( K2, 99 );
+		}
+
+		// An arbiter, not an actor: it runs after both actors finish, so seeing the pre-write value 2 is not
+		// an interleaving, it is a dropped write. A concurrent reader would report 2 on every legitimate
+		// read-before-write and turn this arm into a test of scheduling.
+		@Arbiter
+		public void reader( L_Result r ) {
+			// whichever side survived the conversion must answer the written value, not the 2 it started with
+			Object v = code( a.get( K2 ) );
+			if ( Integer.valueOf( 99 ).equals( v ) ) r.r1 = "1";
+			else if ( Integer.valueOf( 2 ).equals( v ) ) r.r1 = "lost";
+			else r.r1 = v;
+		}
+	}
+
 	// ---- reset against a read ----
 
 	@JCStressTest

@@ -35,7 +35,10 @@ set -euo pipefail
 MODE="${1:-quick}"
 JAR="${JAR:-target/benchmarks.jar}"
 SWEEP="${SWEEP:-0,4,6,8,10,12,13,50}"
-CELLS='SizingBench.(putScan|putBlind|templateCopy|templateCopyWithBuild|presizeExact|presizedDirectFill)$'
+# The *_Shipped cells size to ArgumentImpl.java:95's rule, not to the pair count, and are the
+# baselines the spec should have been quoting all along. emptyArgScope* is the zero-parameter call
+# (getZac), which pays the 8-slot floor on a pool miss and nothing on a pool hit.
+CELLS='SizingBench.(putScan|putBlind|templateCopy|templateCopyWithBuild|presizeExact|presizedDirectFill|presizeShipped|putBlindShipped|presizedDirectFillShipped|emptyArgScopeShipped|emptyArgScopeLazy)$'
 # Extra JVM flags for the measurement fork. The SuperWord A/B uses JVM_FLAGS="-XX:-UseSuperWord".
 JVM_FLAGS="${JVM_FLAGS:-}"
 
@@ -62,6 +65,11 @@ echo "# java=$(java -version 2>&1 | head -1)"
 echo "# vector_flags=$(java $JVM_FLAGS -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E '^( *)intx MaxVectorSize|^( *)bool UseSuperWord|^( *)intx UseAVX|^( *)intx UseSSE' | awk '{print $2 "=" $4}' | tr '\n' ' ')"
 echo "# jvm_flags=${JVM_FLAGS:-<none>}"
 echo "# sweep=$SWEEP"
+# The capacities the sizing cells actually allocate, for every occupancy in this sweep. shippedCapacity
+# mirrors ArgumentImpl.java:95 by hand, so if Lucee changes the rule these numbers move without the
+# cells changing. Recording them is what lets a capture be re-read against a later impl - the same
+# reason the vector line above exists. A figure without its capacity is not re-checkable.
+echo "# capacities=$(java -cp "$JAR" bench.Capacities $SWEEP 2>/dev/null || echo 'unavailable - see SizingBench.shippedCapacity')"
 echo "# cells=$CELLS"
 echo "# forks=$F warmup=$WI x $W, measure=$I x $R"
 echo

@@ -61,7 +61,7 @@ done
 # AND in the "N matching test results" count, so the only evidence an arm ran is its own name in
 # the transcript. Count what is named and fail loudly if the suite is short.
 EXPECTED_ARMS="BlindAppendVsPublish PublishThenRead AppendPublishVsGet UpdateVsGet
-UpdatePairVsGet GrowthVsGet ConvertVsGet DeleteShiftVsPositional IteratorPairVsDelete
+UpdatePairVsGet GrowthVsGet ConvertVsGet ConvertVsPut DeleteShiftVsPositional IteratorPairVsDelete
 DeleteThenKeysArbiter DeleteCompactionVsKeys DeleteCompactionVsGetAt ResetVsGet"
 
 named=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.[A-Za-z]+' jcstress.txt \
