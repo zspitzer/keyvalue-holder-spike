@@ -106,6 +106,18 @@ Ratios survive the sharding; absolute ns do not. This is why the tiers above spl
 **The crossover against the `synchronized` maps moved.** Against a sync `HashMap` the holder wins at n=30 (7.07 vs 8.94) and loses at n=50 (9.47 vs 8.87), so the crossover is **n≈40**, not the laptop's n≈50. Against a sync `LinkedHashMap` it still wins at n=50 (9.47 vs 9.54) — that crossover is past n=50. A monitor costs ~9 ns on this host, not the ~16 ns the laptop capture implied.
 
 The bare-map columns are single-probe `map.get(key)`, so unlike `RESULTS.md`'s `shapes-get.txt` baselines they carry no `containsKey()` + `get()` inflation.
+## How a CI round lands here
+
+A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
+
+```sh
+gh run download <runId> -D /tmp/kv-ci-<tag>                    # summary.md, <tag>.txt, *-shard*.json
+gh run view <runId> --log --log-output=/tmp/kv-ci-<tag>/logs   # raw job stdout
+```
+
+Both jobs upload `summary.md` (a copy of `$GITHUB_STEP_SUMMARY`, the interpreted table), the `<tag>.txt` capture, the shard jsons and the raw step transcripts. `$GITHUB_STEP_SUMMARY` itself is consumed when the job ends, so the copy in the artifact is the only local way to read the thresholds section. `/tmp/kv-ci-<tag>` is scratch — delete it once the round is written up here. Absolute ns from a shared runner stays unusable; the ratios in `summary.md` are what get recorded.
+
+**Dispatching:** push the spike repo first, since a dispatch runs whatever is on `main`. `stress=off` skips the correctness leg for a ratios-only round; `lucee-projects` commits stay local unless the spec is going somewhere public.
 ## The verdict this log supports
 
 Deleting `long[] hashes` is **net-negative from n≈13 up**. Stride-2's hit win has already collapsed to 0.17 ns by n=30, while its miss costs 1.64× at n=13 and 2.04× at n=30. Only the n≤8 region pays, and there it pays because of the single-array layout, not because of identity-first. So item 5 closes as: keep the parallel `long[]`, and if anything is taken from stride-2 it is the small-n peel, not the layout swap.
