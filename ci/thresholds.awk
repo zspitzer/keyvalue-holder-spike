@@ -50,6 +50,15 @@ BEGIN {
 # Do NOT parse the per-fork "Result" blocks instead: they carry no parameter value, so the
 # occupancy of each block has to be reconstructed from the preceding "# Parameters:" header.
 # The tail table has the param in the same row as the score.
+# The capture's self-describing banner. jmh-grid.sh prints it precisely so a figure can be
+# re-read against a later host or impl, and this reporter is where a reader actually lands -
+# so the fork flags have to survive into the report, not just into the file. A width cap or a
+# SuperWord A/B changes what the numbers MEAN; a table without that line is a trap.
+/^#[ \t]*jvm_flags=/   { jvmflags = substr($0, index($0, "=") + 1); next }
+/^#[ \t]*vector_flags=/ { vecflags = substr($0, index($0, "=") + 1); next }
+/^#[ \t]*host=/        { hostline = substr($0, index($0, "=") + 1); next }
+
+
 /^Benchmark[ \t]+\(.*\)/ {
 	seen_header = 1
 	# Columns are resolved from the header, never guessed by offset. With a second @Param the
@@ -120,7 +129,15 @@ END {
 	printf ", occupancy = "
 	for (i = 1; i <= noccs; i++) printf "%s%s", (i > 1 ? "," : ""), occs[i]
 	print ""
-	print ""
+	# What the fork actually ran with. A ratio from a width-capped run is not the same claim as
+	# one from a host-default run, so it cannot be a footnote in the transcript.
+	if (hostline != "" || jvmflags != "" || vecflags != "") {
+		if (hostline != "") printf "host: `%s`", hostline
+		if (vecflags != "") printf "%svector: `%s`", (hostline != "" ? " - " : ""), vecflags
+		print ""
+		printf "fork flags: `%s`\n", (jvmflags != "" ? jvmflags : "<none>")
+		print ""
+	}
 
 	# Which cells actually arrived. A grid missing a cell (bad selector, compile error) would
 	# otherwise produce a short table that looks complete.
