@@ -137,7 +137,7 @@ Run `46324499114`, sha `ac269b7`, both arches, the first ratios-only dispatch. T
 | 30 | 1.07× | 1.07× | 1.10× | 0.97× |
 | 50 | 1.26× | 1.27× | 1.45× | 1.25× |
 
-**Arm repeats to ±0.01×; x86 swings ~0.3× between rounds.** Same flags, same runner type, nothing changed in the jar. So the arm runner is the CI arch that produces quotable ratios and x86 is only the architecture control — an x86 CI number is not evidence, and a single x86 round cannot resolve a threshold. Round 8 dispatches arm alone for this reason.
+**Arm repeats to ±0.01×; x86 swings ~0.3× between rounds.** Same flags, same runner type, nothing changed in the jar. Both arches still matter equally — x86 is not decorative output, it just needs more rounds or a bigger `repeat` before its ratio resolves a threshold. Round 8 dispatched arm alone by mistake; round 9 goes back to `arch=both` with `repeat=2`.
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:

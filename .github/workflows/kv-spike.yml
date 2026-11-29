@@ -255,14 +255,14 @@ jobs:
               echo "> green run here means nothing about those arms."
               echo
             fi
-            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u)
+            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
             echo "| arm | verdict |"
             echo "| --- | --- |"
             if [ -n "$ran" ]; then
               for a in $ran; do
                 if grep -qE "\[FAILED\] bench\.KeyValueStress\.$a\b" "$JS"; then
                   note="FAILED"
-                  grep -qi "Observed forbidden state.*$a\b" "$JS" && note="FAILED (forbidden)"
+                  grep -qi "Observed forbidden state.*$a\b" "$JS" && note="FAILED (forbidden)" || true
                   case "$a" in ResetVsGet) note="FAILED *(known: unguarded reset())*" ;; esac
                   echo "| \`$a\` | **$note** |"
                 else
@@ -273,7 +273,7 @@ jobs:
               echo "| (none parsed) | no jcstress transcript - \`stress=off\`, or see jcstress.txt |"
             fi
             echo
-            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l)**"
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
             echo
           } >> "$S"
 
@@ -281,11 +281,11 @@ jobs:
           {
             echo "### Negative control"
             echo
-            hits=$(grep -i 'Observed forbidden state' "$NV" 2>/dev/null | wc -l)
+            hits=$(grep -i 'Observed forbidden state' "$NV" 2>/dev/null | wc -l || true)
             if [ "$hits" -gt 0 ]; then
               echo "Fired - **$hits** forbidden observations with \`-Dkv.novalidate=true\`:"
               echo
-              grep -i 'Observed forbidden state' "$NV" | sed -E 's/ \[-XX.*//' | sort | uniq -c | sed -E 's/^ +([0-9]+) /- **\1x** /'
+              grep -i 'Observed forbidden state' "$NV" | sed -E 's/ \[-XX.*//' | sort | uniq -c | sed -E 's/^ +([0-9]+) /- **\1x** /' || true
             else
               if [ "$NV" = /dev/null ]; then
                 echo "Leg skipped (`stress=off`) - no negative-control transcript on this run."
@@ -460,8 +460,8 @@ jobs:
             echo "| vector (host default) | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
             echo '| grid fork flags | `superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}` -> '"'"'$([ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord " || echo "")$( [ "${{ inputs.maxvector }}" != "default" ] && echo "-XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "<no width cap>")'"'"' |'
             echo
-            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u)
-            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l)**"
+            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
             echo
           } >> "$S"
 
