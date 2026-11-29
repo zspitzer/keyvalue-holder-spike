@@ -88,6 +88,24 @@ Error bars are ±0.1 to ±0.5 on all 24 cells, so nothing in this table is noise
 
 Ratios survive the sharding; absolute ns do not. This is why the tiers above split at ratios rather than at fork count.
 
+## Round 5 — desktop gate, `shape`, unsharded, 2026-11-29 — the map baseline on this host
+
+`test-output/analysis/r5-shape.txt` / `.json`, `-f 3 -wi 3 -i 8`, sweep `5,8,13,30,50`, the six `getHit` columns, 24 iterations per cell, 8m33s.
+
+| cell | n=5 | n=8 | n=13 | n=30 | n=50 |
+| --- | --: | --: | --: | --: | --: |
+| `getHitHolderBare` | 5.18 | 4.60 | 4.95 | 7.07 | 9.47 |
+| `getHitHolderBound` | 6.18 | 5.15 | 5.44 | 8.01 | 9.70 |
+| `getHitHm` | 2.54 | 2.80 | 3.92 | 3.37 | 3.18 |
+| `getHitHmSync` | 9.30 | 9.08 | 9.12 | 8.94 | 8.87 |
+| `getHitLhm` | 2.73 | 2.87 | 2.99 | 2.96 | 2.84 |
+| `getHitLhmSync` | 9.40 | 9.24 | 9.92 | 9.32 | 9.54 |
+
+**The unbound read against a bare `HashMap` is 2.0× / 1.3× / 3.0×** at n=5 / 13 / 50 — the n=13 gap is far smaller than the laptop's 1.5×, because the bare map's own probe got slower here.
+
+**The crossover against the `synchronized` maps moved.** Against a sync `HashMap` the holder wins at n=30 (7.07 vs 8.94) and loses at n=50 (9.47 vs 8.87), so the crossover is **n≈40**, not the laptop's n≈50. Against a sync `LinkedHashMap` it still wins at n=50 (9.47 vs 9.54) — that crossover is past n=50. A monitor costs ~9 ns on this host, not the ~16 ns the laptop capture implied.
+
+The bare-map columns are single-probe `map.get(key)`, so unlike `RESULTS.md`'s `shapes-get.txt` baselines they carry no `containsKey()` + `get()` inflation.
 ## The verdict this log supports
 
 Deleting `long[] hashes` is **net-negative from n≈13 up**. Stride-2's hit win has already collapsed to 0.17 ns by n=30, while its miss costs 1.64× at n=13 and 2.04× at n=30. Only the n≤8 region pays, and there it pays because of the single-array layout, not because of identity-first. So item 5 closes as: keep the parallel `long[]`, and if anything is taken from stride-2 it is the small-n peel, not the layout swap.
