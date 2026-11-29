@@ -106,6 +106,25 @@ Ratios survive the sharding; absolute ns do not. This is why the tiers above spl
 **The crossover against the `synchronized` maps moved.** Against a sync `HashMap` the holder wins at n=30 (7.07 vs 8.94) and loses at n=50 (9.47 vs 8.87), so the crossover is **n≈40**, not the laptop's n≈50. Against a sync `LinkedHashMap` it still wins at n=50 (9.47 vs 9.54) — that crossover is past n=50. A monitor costs ~9 ns on this host, not the ~16 ns the laptop capture implied.
 
 The bare-map columns are single-probe `map.get(key)`, so unlike `RESULTS.md`'s `shapes-get.txt` baselines they carry no `containsKey()` + `get()` inflation.
+
+## Round 6 — CI gate, `stride2`, sharded 4, JDK 27, 2026-11-29 — arm and x86 together
+
+Run `46323080451`, sha `5a08351`, `mode=quick repeat=1`, 11m10s, both arches. Captures `stride2-gate.txt` per job with shards `stride2-gate-shard0..2.json` — the `tag` input did **not** reach `ci/gate.sh` because the step assigned `TAG` as a shell variable instead of exporting it into the invocation, so the tag was ignored and the two jobs wrote the same capture name. Fixed forward in the workflow.
+
+| cell | arm n=5 | arm n=13 | arm n=30 | arm n=50 | x86 n=5 | x86 n=13 | x86 n=30 | x86 n=50 |
+| --- | --: | --: | --: | --: | --: | --: | --: | --: |
+| `getHitHolderBare` | 8.8 | 9.3 | 15.4 | 19.5 | 12.4 | 14.6 | 23.2 | 26.8 |
+| `getHitStride2Distinct` | 5.2 | 9.1 | 16.5 | 24.5 | 9.5 | 14.1 | 25.4 | 38.8 |
+| `getHitStride2Same` | 5.2 | 9.1 | 16.4 | 24.6 | 5.5 | 9.3 | 16.6 | 26.3 |
+| `getHitHolderSameInstance` | 8.0 | 8.9 | 14.9 | 18.9 | 9.9 | 9.3 | 13.9 | 18.7 |
+| `getMissStride2` | 8.4 | 16.7 | 30.3 | 46.7 | 12.3 | 20.4 | 37.6 | 63.9 |
+
+**stride-2 / parallel-array ratio** — desktop round 2 was 0.48 / 0.86 / 0.97 / 1.16 at n=5 / 13 / 30 / 50. Arm: **0.59 / 0.98 / 1.07 / 1.26**. x86: **0.77 / 0.97 / 1.10 / 1.45**. Same direction, and both runners disagree with the desktop at **n=30**: the desktop read that as a 0.97× win, both CI arches read it as a loss. That moves the crossover from n≈30 to **n≈13**, which only strengthens the round 2 verdict — the win shrinks to n≤8.
+
+`getHitStride2Same` tracks `getHitStride2Distinct` on arm within 0.1 ns at every size, which confirms identity-first buys nothing. On x86 they diverge (5.5 against 9.5 at n=5, 26.3 against 38.8 at n=50), but the x86 bars are ±2.7–±6.8 ns on a 4-core shared runner, so that is noise, not an effect.
+
+Host headers: arm `MaxVectorSize=16, ArrayOperationPartialInlineSize=16`; x86 `MaxVectorSize=32, UseAVX=2, ArrayOperationPartialInlineSize=0` — neither runner vectorises like the 9950X3D (`MaxVectorSize=64, UseAVX=3`). Both legs ran jcstress clean with the negative control firing on arm.
+
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
