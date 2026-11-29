@@ -3,12 +3,12 @@
 The capture log for the holder's internals. One section per round: the host header as the capture recorded it, the flags, the table, and what the round established. Numbers live here, verdicts live in
 `lucee-projects/runtime/scope-pool/kv-phase-6-holder-internals.md`.
 
-Captures are produced by `ci/gate.sh` and land in `test-output/analysis/` (gitignored — this file is the record, the capture is the artifact). Run a round with:
+Captures are produced by `ci/gate.sh` and land in `test-output/analysis/` (gitignored — this file is the record, the capture is the artifact). **A capture is named `<round>-<gate>`, with the host or shard suffix when it matters:** `r1-stride2-laptop.txt`, `r2-stride2.txt`, `r3-miss-s0.txt`. The number orders the rounds, the gate says what it measured, and the host and flags are inside the header. Run a round with:
 
 ```sh
-TAG=<host>-<gate> SHARDS=<n> ./ci/gate.sh gate <gate>     # a decision: -f 3 -wi 3 -i 8
-TAG=<host>-<gate> SHARDS=<n> ./ci/gate.sh smoke <gate>    # direction: -f 1 -wi 2 -i 3
-./ci/gate.sh baseline <gate>                             # freeze the accepted capture
+TAG=r5-shape ./ci/gate.sh gate shape          # a decision: -f 3 -wi 3 -i 8
+TAG=r5-shape-s ./ci/gate.sh smoke shape       # direction: -f 1 -wi 2 -i 3, sharded
+./ci/gate.sh baseline stride2                 # freeze the accepted capture -> <gate>-baseline.txt
 ```
 
 ## The arms, and what each one is allowed to decide
@@ -23,7 +23,7 @@ Sharding runs N concurrent single-threaded JMH invocations. It cuts wall time ab
 
 ## Round 1 — laptop gate, `stride2`, 2026-11-29 — **SUPERSEDED**
 
-`test-output/analysis/stride2-gate.txt`, `-f 2 -wi 3 -i 5`, JDK 25.0.5.1, x86 AVX-512, no host header in the capture. 10 samples/cell.
+`test-output/analysis/r1-stride2-laptop.txt` (`-f 2 -wi 3 -i 5`, JDK 25.0.5.1, x86 AVX-512, no host header in the capture). 10 samples/cell. Frozen as `r1-stride2-baseline.txt`.
 
 | cell | n=5 | n=13 | n=50 |
 | --- | --: | --: | --: |
@@ -37,7 +37,7 @@ This is what the spec's "the answer is hybrid" was argued from. It is superseded
 
 ## Round 2 — desktop gate, `stride2`, unsharded, 2026-11-29 — **decision**
 
-`test-output/analysis/desktop-stride2.txt`, `-f 3 -wi 3 -i 8`, sweep `5,8,13,30,50`, 24 samples/cell, 7m07s.
+`test-output/analysis/r2-stride2.txt`, `-f 3 -wi 3 -i 8`, sweep `5,8,13,30,50`, 24 samples/cell, 7m07s.
 
 ```
 # host=x86_64 nproc=32
@@ -66,7 +66,7 @@ Error bars are ±0.1 to ±0.5 on all 24 cells, so nothing in this table is noise
 
 ## Round 3 — desktop gate, `miss`, sharded 4, 2026-11-29 — decision-grade direction, ratios only
 
-`test-output/analysis/desktop-miss-shard4.txt`, `-f 3 -wi 3 -i 8`, `SHARDS=4`, 24 samples/cell. Sharded, so read the ratios rather than the ns.
+`test-output/analysis/r3-miss.txt` (shards `r3-miss-s0..2`), `-f 3 -wi 3 -i 8`, `SHARDS=4`, 24 samples/cell. Sharded, so read the ratios rather than the ns.
 
 | cell | n=5 | n=8 | n=13 | n=30 | n=50 |
 | --- | --: | --: | --: | --: | --: |
@@ -78,7 +78,7 @@ Error bars are ±0.1 to ±0.5 on all 24 cells, so nothing in this table is noise
 
 ## Round 4 — desktop gate, `stride2`, sharded 4, 2026-11-29 — the sharding calibration
 
-`test-output/analysis/desktop-stride2-shard4.txt`, same flags as round 2 with `SHARDS=4`, 2m53s against round 2's 7m07s.
+`test-output/analysis/r4-stride2-s4.txt` (shards `r4-stride2-s4-s0..2`), same flags as round 2 with `SHARDS=4`, 2m53s against round 2's 7m07s.
 
 | cell | n=5 | n=13 | n=50 | sharded / unsharded |
 | --- | --: | --: | --: | --: |

@@ -50,6 +50,13 @@ on:
         type: choice
         options: [ 'off', 'stride2', 'mask', 'miss', 'overwrite', 'shape' ]
         default: 'off'
+      tag:
+        # Names the capture the same way a desktop round does (<round>-<gate>), so two dispatches
+        # of the same gate are distinguishable in the artifact instead of overwriting each other.
+        # Defaults to the gate name.
+        description: 'Capture tag for the gate leg, e.g. r6-stride2'
+        required: false
+        default: ''
       superword:
         # The A/B that turns the n=50 arch difference into an explanation instead of a delta.
         # putScan is the vectorised cell, putBlind is not, so disabling SuperWord is predicted to
@@ -172,7 +179,9 @@ jobs:
           # ci/gate.sh takes the cell regex positionally and writes its own host header into the
           # capture, so this capture is comparable to a desktop one. Sharded: iteration evidence,
           # not a decision.
-          TAG=ci-${{ inputs.gate }} SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          TAG="${{ inputs.tag }}"
+          TAG="${TAG:-ci-${{ inputs.gate }}}"
+          SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
       - name: profile the scan (why does putScan degrade with n)
@@ -314,7 +323,7 @@ jobs:
             summary.txt
             grid.txt
             gate.txt
-            ci-*-shard*.json
+            *-shard*.json
             profile.txt
             profile/
             jmh-smoke.txt
@@ -378,7 +387,9 @@ jobs:
           # ci/gate.sh takes the cell regex positionally and writes its own host header into the
           # capture, so this capture is comparable to a desktop one. Sharded: iteration evidence,
           # not a decision.
-          TAG=ci-${{ inputs.gate }} SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          TAG="${{ inputs.tag }}"
+          TAG="${TAG:-ci-${{ inputs.gate }}}"
+          SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
 
@@ -458,7 +469,7 @@ jobs:
             summary.txt
             grid.txt
             gate.txt
-            ci-*-shard*.json
+            *-shard*.json
             profile.txt
             profile/
             jmh-smoke.txt
