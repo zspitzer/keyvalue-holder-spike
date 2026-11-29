@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# The shape comparison: the holder against every map a scope can bind into, at the same n, with the SAME cell shape.
+#
+# Why this exists. The n-series (ci/n-series.sh) gives the holder's own curve. A curve with no baseline says nothing
+# about whether the holder is good - it only says what it costs. This runs the identical shape (holder prefilled to n,
+# one op on a hit) against the three shapes a scope actually migrates into, so the columns are comparable.
+#
+#   phase2   the KV holder, bound, per-thread seqlock scan
+#   linked   Collections.synchronizedMap( LinkedHashMap ) - the ArgumentImpl shape (StructImpl:111 + makeSynchronized)
+#   regular  Collections.synchronizedMap( HashMap )        - the LocalImpl shape (TYPE_REGULAR)
+#   chm      ConcurrentHashMapNullSupport                  - the alternative, no wrapper
+#
+# The hits use a FRESH Key instance per op (ScanBench.hit() builds one from a stored array), so the map arms pay
+# hashCode() + bucket probe + equals, while the holder pays one cached h64 compare per slot. That is the real
+# difference between the designs, not an artefact - a compiled page hands back the same instance, but a scope read
+# from a cache miss does not, so the fresh-instance arm is the honest floor.
+#
+# Read as: the wall is where the holder stops winning. Below it the holder's O(n) scan beats a map's O(1) probe
+# because n is small and the probe costs a hash; above it the map wins and the scan never will.
+#
+#   ci/shapes.sh quick    # -f 1 -wi 2 -i 3 -w 300ms -r 300ms  (~4 min for the full sweep)
+#   ci/shapes.sh full     # -f 2 -wi 3 -i 5 -w 500ms -r 500ms
+#   ci/shapes.sh put      # quick, put cells only
+#   ci/shapes.sh get      # quick, get cells only
+
+set -euo pipefail
+
+MODE="${1:-quick}"
+JAR="${JAR:-target/benchmarks.jar}"
+SWEEP="${SWEEP:-13,30,50,64,128,256,500,1000}"
+JVM_FLAGS="${JVM_FLAGS:-}"
+
+GET='scanHit(Phase2|Linked|Regular|Chm)$'
+PUT='put(Phase2|Linked|Regular|Chm)$'
+
+case "$MODE" in
+	quick) F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.($GET|$PUT)" ;;
+	full)  F=2; WI=3; I=5; W=500ms; R=500ms; CELLS="ScanBench.($GET|$PUT)" ;;
+	put)   F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$PUT" ;;
+	get)   F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$GET" ;;
+	*)     echo "unknown mode '$MODE' (quick|full|put|get)" >&2; exit 1 ;;
+esac
+
+if [ ! -f "$JAR" ]; then
+	echo "no $JAR - run 'mvn -B -q -DskipTests package' first" >&2
+	exit 1
+fi
+
+echo "# ci/shapes.sh mode=$MODE"
+echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || echo '?')"
+echo "# java=$(java -version 2>&1 | head -1)"
+echo "# vector_flags=$(java $JVM_FLAGS -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E '^( *)intx MaxVectorSize|^( *)bool UseSuperWord|^( *)intx UseAVX' | awk '{print $2 "=" $4}' | tr '\n' ' ')"
+echo "# jvm_flags=${JVM_FLAGS:-<none>}"
+echo "# sweep=$SWEEP"
+echo "# cells=$CELLS"
+echo "# forks=$F warmup=$WI x $W, measure=$I x $R"
+echo
+
+java $JVM_FLAGS -jar "$JAR" "$CELLS" \
+	-p "size=$SWEEP" \
+	-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R"

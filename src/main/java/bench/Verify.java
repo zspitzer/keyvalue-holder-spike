@@ -37,8 +37,7 @@ public final class Verify {
 		check( "cascade: an undeclared name reaches variables", Verify::cascadeUndeclaredFalls );
 		check( "cascade: lazy builds on first probe, not before", Verify::cascadeLazyBuilds );
 		check( "cascade: all three modes agree on a passed argument", Verify::cascadeModesAgree );
-
-
+		check( "the n-series probe hits at every n it sweeps", Verify::nSeriesProbeHits );
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
 			System.exit( 1 );
@@ -127,6 +126,26 @@ public final class Verify {
 			eq( plain.get( new Key( "absent" ) ), bound.get( new Key( "absent" ) ), "absent key" );
 			eq( plain.getAt( n ), bound.getAt( n ), "positional past the end at " + n );
 			eq( Arrays.toString( plain.keys() ), Arrays.toString( bound.keys() ), "keys at " + n );
+		}
+	}
+
+	/**
+	 * The n-series benchmark cells never assert anything - they time one get/put and report a number. If the probe key
+	 * is wrong (wrong slot, an unbound holder where a bound one was meant), `get` returns the NOT_FOUND sentinel, which
+	 * is an ordinary Object, so JMH times a MISS and prints a plausible ns/op. Nothing looks broken. This pins the
+	 * exact probe those cells use: slot occupancy/2, bound and unbound, at every size the sweep runs.
+	 */
+	private static void nSeriesProbeHits() {
+		for ( int n: new int[] { 0, 13, 50, 100, 250, 500, 1000 } ) {
+			KeyValueArrHashed plain = build( false, n );
+			KeyValueArrHashed bound = build( true, n );
+			if ( n == 0 ) continue; // nothing to probe; the cell reports the construction floor
+			Key probe = new Key( "k" + ( n / 2 + 1 ) );
+			for ( KeyValueArrHashed h: new KeyValueArrHashed[] { plain, bound } ) {
+				Object v = h.get( probe );
+				if ( v == KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "n-series probe misses at n=" + n + " (holder is " + ( h == bound ? "bound" : "unbound" ) + ")" );
+				eq( v, n / 2 + 1, "n-series probe value at " + n );
+			}
 		}
 	}
 

@@ -45,6 +45,8 @@ The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike:
 | `SizingBench.putBlindOnly` / `putScanOnly` / `resetOnly` / `setValueAtOnly` | the per-put probe — **tried, and retired**: one-op cells cannot resolve sub-ns work because the fixed per-op cost is larger than the difference. Moved to `Scope.Thread` scratch 2026-11-29 and the delta barely moved (13.98 vs 6.58 at n=13), so the shared field was a contributing cause, not the cause. Kept for the `resetOnly` floor and the negative result |
 | `FootprintBench` holder / linked / regular / chm | bytes per struct, which gates defaulting small structs to `TYPE_KV` |
 | `DeleteBench.removeBound` vs `removeWrapped` | the cost this design *adds*: compaction. Sizes × delete index 1 / 13 / 50 |
+| `SizingBench.getHitAtN` / `putHitAtN` / `getHitAtNBound` / `putHitAtNBound` | **one** ordinary op against a holder that already holds n — the only shape that isolates the scan from construction. `putHitAtN` hits, so it pays scan + overwrite and never grows. Bound is per-thread (a bound hit writes the epoch). Sizes 0 / 13 / 50 / 100 / 250 / 500 / 1000. **The `bound`/unbound `put` split is the `setBind` cliff: 22.36 vs 3.50 ns at n=0** |
+| `ScanBench.scanHit{Phase2,Linked,Regular,Chm}` / `put{Phase2,Linked,Regular,Chm}` | the **baseline** for the n series: the identical shape (prefilled, one hit) against the holder and the three maps a scope can bind into. `Phase2` = holder, `Linked` = `synchronizedMap(LinkedHashMap)` (the `ArgumentImpl` shape), `Regular` = `synchronizedMap(HashMap)` (`LocalImpl`), `Chm` = `ConcurrentHashMapNullSupport`. Sizes 13 / 30 / 50 / 64 / 128 / 256 / 500 / 1000. **The holder wins reads to n≈256 against the sync maps, ties CHM only at n=13, and loses every write** |
 
 > ## ⚠ The sizing cells hand-mirror a formula that lives in Lucee, and nothing checks it
 >
@@ -97,6 +99,26 @@ Negative control: `-Dkv.novalidate=true` drops the epoch re-validation on reads,
 
 JMH runs 10 s per iteration by default, so a full grid is minutes, not seconds: 12 combos x 3 iterations is ~6 min. A quick cell needs `-wi 1 -i 1` and trimmed `-p`, not just `-f 1`.
 `jcstress.bat` fails visibly when the run matched no tests or reported no results — an empty run must not read as success.
+
+### The sweep scripts (`ci/`)
+
+These produce the captures above. They print a self-describing banner (host, JDK, vector flags, fork flags, capacities)
+before any number, so a capture can be re-read against a later host or a changed impl.
+
+```sh
+ci/jmh-grid.sh quick     # the phase 6 threshold sweep: putScan/putBlind/templateCopy/presize*/emptyArgScope*
+ci/jmh-grid.sh full      # same, -f 1 -wi 3 -i 5 -w 500ms -r 500ms. ~9 min
+ci/n-series.sh quick     # one put/get against a holder holding n, bound and unbound. occupancy 0..1000
+ci/shapes.sh get         # the holder vs CHM / LinkedHashMap sync / HashMap sync, reads
+ci/shapes.sh put         # the same, writes
+```
+
+`JVM_FLAGS` is honoured by all three: `JVM_FLAGS="-XX:MaxVectorSize=16" ci/jmh-grid.sh full` is the width probe. It works,
+but **not on a shared runner** — the 16-byte cap pushed the CI bars from ±2% to ±700%, see the width probe note in Results.
+
+`ci/thresholds.awk` reads a `jmh-grid.sh` capture and prints ratios with error bars, refusing to call a straddling bar a
+threshold: `awk -v label="x86/JDK25" -f ci/thresholds.awk grid.txt`. It also echoes the fork flags into the report, so a
+width-capped or SuperWord-toggled run cannot be mistaken for a host-default one.
 
 ## Pre-flight: what this host is, before any number
 
@@ -318,3 +340,94 @@ A published resize costs ~1.7-1.9x the unpublished one and adds one `Holder` per
 Error bars are wide at 2 forks (`±` up to 32 ns on the holder walk); treat the ratios, not the decimals. The jcstress pair below needs a rerun — the first attempt passed `-m stress` twice and jcstress refused it.
 
 Record tables here when they exist, with the capture tag next to each.
+
+### The n series: one ordinary put and get against a holder that already holds n (`n-series-quick.txt`, 2026-11-29, JDK 25.0.5, `-p occupancy=0,13,50,100,250,500,1000 -f 1 -wi 2 -i 3`)
+
+The fill cells cannot answer this. They build the holder inside the op, so they price construction and average the scan
+over the n/2 fill steps that populated it. These four cells prefilled the holder once per trial and do **one** op:
+
+| n | `getHitAtN` | `putHitAtN` | `getHitAtNBound` | `putHitAtNBound` |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 1.59 | 3.50 | 2.28 | **22.36** |
+| 13 | 6.38 | 6.64 | 8.52 | 23.01 |
+| 50 | 14.45 | 9.74 | 17.86 | 30.60 |
+| 100 | 22.36 | 17.49 | 22.21 | 29.86 |
+| 250 | 30.06 | 24.53 | 25.98 | 37.07 |
+| 500 | 47.41 | 46.68 | 46.20 | 57.50 |
+| 1000 | 78.31 | 84.93 | 75.72 | 91.20 |
+
+`putHitAtN` **hits** an existing key, so it pays the duplicate scan and an overwrite: no `grow()`, no append. The probe is
+the middle slot (`occupancy / 2`), not slot 0, because `matchMask` builds a mask over the whole array and then walks the
+set bits - slot 0 short-circuits on the first candidate and understates the scan. Bound is measured on a per-thread
+holder, not the trial-scoped `bound` field, because a bound hit writes an odd epoch, the slot and an even epoch; sharing
+one across fork threads would measure the epoch cache line bouncing, not the seqlock.
+
+**What the curve says.**
+
+1. **The flat-to-64 block story does not show up as flat.** Unbound `get` goes 6.38 (n=13) → 14.45 (n=50) → 22.36 (n=100),
+   i.e. roughly linear in n with **no plateau below 64**. `matchMask` builds an n-long mask whatever n is, so the mask
+   build is already O(n) *before* the block walk; one block is not a constant-cost region, it is a smaller linear one.
+   The "7.3-11.4 ns regardless of position" figure that `kv-future-promotion` is built on is a **fill-derived number on a
+   different cell**, not this measurement - do not read these columns as contradicting it, read them as the missing shape.
+2. **A bound read costs about one extra scan of nothing.** `getHitAtNBound` tracks `getHitAtN` closely (8.52 vs 6.38 at
+   n=13, 75.72 vs 78.31 at n=1000), so the seqlock and its fence are a small fixed addition, not a multiplier. That is the
+   good news for phase 6's publication story.
+3. **A bound WRITE is dominated by the lock, not the scan.** `putHitAtNBound` is **22.36 ns at n=0**, where there is
+   nothing to scan, against `putHitAtN`'s 3.50 - **6.4x**. It then stays nearly flat (22.4 → 30.6) all the way to n=50
+   while the unbound put climbs 3.5 → 9.7. Two different curves: the unbound write is scan-bound and scales with n, the
+   bound write is lock-bound and does not. **This is the strongest evidence yet that `setBind( true )` is a cliff, not a
+   gradual cost** - the moment a holder is published, every write pays ~20 ns of monitor whatever it contains.
+4. **The two curves cross around n≈500.** Past it the scan catches the lock and the bound write is not much worse. Below
+   it, the lock is the whole cost. Which is why scopes (`n` 0-50) should never be published before they are populated.
+
+**Bars are wide** (`-f 1`, 3 iterations: ± up to 94 ns at n=250 on `getHitAtN`) because this was a quick capture to find the
+shape. The *shape* is what is trustworthy here, not the decimals: the n=0 bound/unbound split is 6.4x with a ±5.2 bar on
+22.36, so that one is solid; the 250/500 cells are not. A `full` re-run is the next step if any of these get quoted.
+
+### Where the holder stops winning: the shape baseline (`shapes-get.txt` / `shapes-put.txt`, 2026-11-29, JDK 25, `-p size=13,30,50,64,128,256,500,1000 -f 1 -wi 2 -i 3`)
+
+A curve with no baseline says what the holder costs, not whether that is good. These run the identical shape — holder
+prefilled to n, one hit — against every map a scope can bind into. `ci/shapes.sh`.
+
+**Reads.** The hit key is a **fresh instance** (`ScanBench.hit()`), so the map arms pay `hashCode` + bucket probe + `equals`
+and the holder pays one cached `h64` per slot. That is the honest floor, not an artefact: a compiled page reuses its `Key`
+instance, but a key-cache miss past `lucee.cache.variableKeys` does not.
+
+| n | holder | **CHM** | `LinkedHashMap` sync | `HashMap` sync |
+| ---: | ---: | ---: | ---: | ---: |
+| 13 | **9.32** | 8.58 | 32.67 | 32.26 |
+| 30 | 11.84 | **9.22** | 32.80 | 33.58 |
+| 50 | 18.57 | **8.38** | 32.73 | 39.00 |
+| 64 | 21.64 | **8.60** | 36.97 | 37.82 |
+| 128 | 30.45 | **9.22** | 42.80 | 32.43 |
+| 256 | 30.90 | **9.47** | 44.68 | 33.54 |
+| 500 | 95.14 | **12.72** | 34.51 | 41.26 |
+| 1000 | 177.24 | **9.44** | 32.66 | 33.40 |
+
+- **The holder ties CHM only at n=13, and loses from n=30 up.** CHM is flat at ~9 ns because a hash probe does not care
+  how many entries there are.
+- **Against the two `synchronized` shapes a scope actually binds into, the holder wins out to n≈256** — and at n=13 it is a
+  3.5x win (9.32 vs ~32), because those arms pay a monitor per read.
+- **Every scope in the application lives in the window where the holder wins.** `arguments` is 0–4 keys dominant, ~5.5
+  average, `cgi` 10–30, Preside ~50. The 500–1000 rows are a curiosity — nothing populates a scope that big.
+
+**Writes.** And here the holder loses to *everything*, at every n:
+
+| n | holder (bound) | CHM | `LinkedHashMap` sync | `HashMap` sync |
+| ---: | ---: | ---: | ---: | ---: |
+| 13 | 23.21 | 21.05 | **16.48** | 17.70 |
+| 50 | 24.91 | 23.00 | **16.37** | 16.64 |
+| 128 | 35.33 | 20.53 | 20.88 | **19.04** |
+| 256 | 46.10 | **19.31** | 19.61 | 19.95 |
+| 1000 | 88.94 | 23.72 | **18.19** | 18.47 |
+
+**That is not a scan effect — it is publication.** At n=13 the scan is ~6 ns and the cell costs 23.21; the difference is the
+odd epoch, the store, the even epoch and the lock. The n series above prices that at **~22 ns at n=0**, with nothing to scan
+at all. So this column is `putLocked`, and `putLocked` is dominated by the seqlock, not the table.
+
+> **The trap in this table.** A reader who sees "the holder is slower at every n" and stops is reading the **published**
+> path. Scope population happens *before* publication — that is exactly what `putBlind`/`put` on an unpublished holder
+> measures, and where every item in phase 6 wins. Binding is the end of construction, not the steady state of it. This table
+> is the price side of the "populate before publish" rule, and it is the first measurement that puts a number on it.
+
+

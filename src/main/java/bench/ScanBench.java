@@ -28,6 +28,8 @@ import org.openjdk.jmh.annotations.Warmup;
 @Fork( 3 )
 public class ScanBench {
 
+	// 500 and 1000 belong to `ci/shapes.sh`, which passes them with -p. Kept out of the default so a bare
+	// `run.bat scan ScanBench` stays the size it was.
 	@Param( { "13", "30", "50", "64", "128", "256" } )
 	int size;
 
@@ -125,6 +127,13 @@ public class ScanBench {
 	@Benchmark
 	public void putLinked() {
 		linked.put( hit(), 1 );
+	}
+
+	/** The {@code LocalImpl} shape: {@code Collections.synchronizedMap(HashMap)}. Was missing, so the put row had no
+	 * regular-map control while the get row did. */
+	@Benchmark
+	public void putRegular() {
+		regular.put( hit(), 1 );
 	}
 
 	@Benchmark

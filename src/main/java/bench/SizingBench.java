@@ -37,6 +37,9 @@ import org.openjdk.jmh.infra.Blackhole;
 @Fork( 3 )
 public class SizingBench {
 
+	// The default sweep is the SCOPE range. The n series wants 100..1000, and those belong to `ci/n-series.sh`,
+	// which passes them with -p. Putting them here made a bare `run.bat scan SizingBench` 8x longer for cells that
+	// never needed those sizes - JMH accepts -p values outside this list, so the default stays short.
 	@Param( { "0", "1", "3", "8", "13", "15", "50" } )
 	int occupancy;
 
@@ -69,6 +72,19 @@ public class SizingBench {
 		KeyValueArrHashed poolLifo;
 		/** Filled and released each op, so the clear loop always has work. */
 		KeyValueArrHashed poolCycle;
+		/**
+		 * Prefilled to {@code occupancy} at trial and never reset. The n-series probes read one op against a holder that
+		 * already holds n entries, which the fill cells cannot do because they build the holder inside the op.
+		 * {@code reset()} is deliberately NOT called per op: it keeps capacity but zeroes count, so the op would measure
+		 * a put into an empty n-capacity holder, which is what {@code putScanOnly} already does.
+		 */
+		KeyValueArrHashed filled;
+		/**
+		 * The same prefilled holder, published. Per-thread, not the trial-scoped {@code bound}: a hit on the bound path
+		 * writes an odd epoch, the slot and an even epoch (putLocked), so sharing one across fork threads would contend
+		 * the epoch cache line and the cell would measure the bounce rather than the seqlock.
+		 */
+		KeyValueArrHashed filledBound;
 		int cursor;
 
 		/**
@@ -85,6 +101,11 @@ public class SizingBench {
 			poolLifo = b.newHolder( 16 );
 			poolLifo.reset();
 			poolCycle = b.newHolder( 16 );
+			// filled via put(), not put (blind): the n-series asks about ordinary usage, and the scan is the cost under
+			// test. Built at exact capacity so no grow() lands in the measurement.
+			filled = b.newHolder( b.occupancy );
+			filledBound = b.newHolder( b.occupancy );
+			filledBound.bind();
 		}
 	}
 
@@ -563,6 +584,59 @@ public class SizingBench {
 		pooled.ensureCapacity( occupancy );
 		for ( int i = 0; i < occupancy; i++ ) pooled.put( sameKeys[ i ], i + 1 );
 		bh.consume( pooled );
+	}
+
+	// ---- the n series: one ordinary op against a holder that already holds n ----
+	//
+	// Every fill cell builds the holder inside the op, so it prices construction AND averages the scan over the fill.
+	// These two do the opposite: the holder is prefilled to `occupancy` once per trial, and the op is ONE put or ONE
+	// get. That is the only shape that shows where the scan stops being flat - the fill cells cannot, because at n
+	// they spend most of their time on the n/2 puts and gets that built the holder.
+	//
+	// The middle slot (n/2) is probed, not slot 0: `matchMask` builds a mask over the whole array and then walks the
+	// set bits, so slot 0 short-circuits on the first candidate and understates the scan. n/2 is the average case.
+	//
+	// Unpublished on purpose. A published holder pays the seqlock and its speculating fence per attempt, which is the
+	// read-side cost publication buys - a different question from what a scan costs.
+	//
+	// Read as: `getHitAtN` is the lookup, `putHitAtN` is the duplicate scan (it hits, so no growth and no append).
+	// The curve is expected flat to n=64 (one block, one vector register) and to break past it, where matchMask still
+	// builds an n-long mask but the tail walk at i >= 64 is scalar and touches lines nobody needs.
+
+	/** One ordinary {@code get} of the middle key on a holder holding {@code occupancy} entries. */
+	@Benchmark
+	public Object getHitAtN( Scratch s, Blackhole bh ) {
+		return s.filled.get( sameKeys[ occupancy / 2 ] );
+	}
+
+	/**
+	 * One ordinary {@code put} of a key already present: the duplicate scan at {@code occupancy}, then an overwrite.
+	 * Hits, so there is no growth and no append - the delta against {@link #getHitAtN} is the write path's extra work.
+	 */
+	@Benchmark
+	public void putHitAtN( Scratch s, Blackhole bh ) {
+		s.filled.put( sameKeys[ occupancy / 2 ], 1 );
+		bh.consume( s.filled );
+	}
+
+	/**
+	 * The same read on a PUBLISHED holder: the seqlock, and the epoch re-check that serialises the scan into two halves.
+	 * The delta against {@link #getHitAtN} is what publication costs a reader - the read-side price phase 6's write
+	 * win is bought with.
+	 */
+	@Benchmark
+	public Object getHitAtNBound( Scratch s, Blackhole bh ) {
+		return s.filledBound.get( sameKeys[ occupancy / 2 ] );
+	}
+
+	/**
+	 * The same hit on a published holder: lock, scan, odd epoch, store, even epoch. Everything the unpublished cell
+	 * does not pay, and the reason a bound scope's write cost moves once publication has happened.
+	 */
+	@Benchmark
+	public void putHitAtNBound( Scratch s, Blackhole bh ) {
+		s.filledBound.put( sameKeys[ occupancy / 2 ], 1 );
+		bh.consume( s.filledBound );
 	}
 
 }
