@@ -37,6 +37,14 @@ on:
       repeat:
         description: 'How many times to repeat the jcstress run (more chances to catch a rare reordering)'
         default: '2'
+      stress:
+        # The correctness leg, not a measurement. A perf round against an unchanged jar reproduces
+        # the same verdict, so a ratios-only dispatch can skip it and cut the job in half.
+        description: 'Run the jcstress leg (off for ratios-only rounds)'
+        type: choice
+        options: [ 'on', 'off' ]
+        default: 'on'
+
       grid:
         description: 'JMH threshold sweep'
         type: choice
@@ -109,6 +117,7 @@ jobs:
           mvn -B -q -DskipTests package
 
       - name: jcstress
+        if: ${{ inputs.stress != 'off' }}
         run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results
 
       # THE NEGATIVE CONTROL. Without it every green run above is worthless: a suite that cannot
@@ -117,7 +126,9 @@ jobs:
       #
       # No `set -e`: the failing run is the expected outcome and its exit code is the assertion.
       - name: negative control (must fail)
+        if: ${{ inputs.stress != 'off' }}
         run: |
+
           set -uo pipefail
           rc=0
           # Two independent controls, and they fire for DIFFERENT reasons. Neither is optional.
@@ -359,6 +370,7 @@ jobs:
           mvn -B -q -DskipTests package
 
       - name: jcstress
+        if: ${{ inputs.stress != 'off' }}
         run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results
 
       # NOTE: no negative control here, and that is deliberate. The control depends on store
