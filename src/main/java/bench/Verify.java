@@ -37,6 +37,7 @@ public final class Verify {
 		check( "cascade: an undeclared name reaches variables", Verify::cascadeUndeclaredFalls );
 		check( "cascade: lazy builds on first probe, not before", Verify::cascadeLazyBuilds );
 		check( "cascade: all three modes agree on a passed argument", Verify::cascadeModesAgree );
+		check( "a key is absent only once, so append-at-n cannot be a benchmark cell", Verify::appendKeyIsAbsent );
 		check( "the n-series probe hits at every n it sweeps", Verify::nSeriesProbeHits );
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -135,6 +136,36 @@ public final class Verify {
 	 * is an ordinary Object, so JMH times a MISS and prints a plausible ns/op. Nothing looks broken. This pins the
 	 * exact probe those cells use: slot occupancy/2, bound and unbound, at every size the sweep runs.
 	 */
+	/**
+	 * Documents WHY ShapeBench has no {@code putAppend} cell, and pins the fact that makes one unmeasurable.
+	 *
+	 * <p>A key is absent exactly once. N appends into a holder leave N present keys, so the (N+1)th append of the same
+	 * key is an overwrite - which is what the old trial-scoped cell became after {@code size} operations, and what a
+	 * wrapped key pool produces no matter how large it is. The assertion below is that decay happening: every key is
+	 * absent on its own append, and every one of them is present immediately afterwards. That is the proof the cell
+	 * cannot be salvaged by resizing a pool, and the reason append is measured by {@code SizingBench.putBlind} (an
+	 * unpublished append, no scan) and {@code growth.txt} instead.</p>
+	 */
+	private static void appendKeyIsAbsent() {
+		int pool = 8192;
+		KeyValueArrHashed h = new KeyValueArrHashed( pool );
+		Key[] keys = new Key[ pool ];
+		for ( int i = 0; i < pool; i++ ) keys[ i ] = new Key( "append-" + i );
+		for ( int i = 0; i < pool; i++ ) {
+			if ( h.get( keys[ i ] ) != KeyValueArrHashed.NOT_FOUND ) {
+				throw new AssertionError( "append key " + i + " was already present before its put" );
+			}
+			h.put( keys[ i ], 1 );
+		}
+		if ( h.size() != pool ) throw new AssertionError( "expected " + pool + " pairs, got " + h.size() );
+		// every one of those keys is now present - the decay the old trial-scoped cell could not see
+		for ( int i = 0; i < pool; i++ ) {
+			if ( h.get( keys[ i ] ) == KeyValueArrHashed.NOT_FOUND ) {
+				throw new AssertionError( "re-probe missed " + i + " after its put" );
+			}
+		}
+	}
+
 	private static void nSeriesProbeHits() {
 		for ( int n: new int[] { 0, 13, 50, 100, 250, 500, 1000 } ) {
 			KeyValueArrHashed plain = build( false, n );

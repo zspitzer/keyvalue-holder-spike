@@ -118,6 +118,123 @@ public class ScanBench {
 		return chm.get( miss() );
 	}
 
+	// ---- the ordinary path: one op on an EMPTY target ----
+	//
+	// Every cell above runs against a PRE-FILLED holder, so it prices the scan. A scope's first read happens on an
+	// empty one, and a `structKeyExists` on a fresh scope is the shape with no baseline anywhere in this testbed.
+	// The trees are lazy for exactly this reason: an empty `KeyValueArrHashed(16)` allocates no arrays until the
+	// first put, so the miss tree measures the same thing the map arms do - the lookup, not the construction.
+	//
+	// `bare*` are the SAME holder class with no `bind()`. They are the only place in the testbed that is neither a
+	// scan (empty, but only the first probe) nor a migration. Read the pair: `missBare` is what `exists()` costs on
+	// an unbound `arguments`, and `putBare` is what an undeclared assignment into `local` costs before publication.
+	//
+	// **The WRITE targets are rebuilt per iteration, the READ targets are not.** `hit()` hands out one of `size`
+	// keys, so a trial-scoped write target is empty for the first `size` invocations and holds `size` pairs for the
+	// remaining ~100 million - at which point `putBare` is an overwrite of a populated target and every `putEmpty*`
+	// cell is misnamed. `refreshEmpty()` recreates the write targets at Level.Iteration so the label is true for the
+	// whole measurement. The `miss*` reads cannot insert, so their targets stay empty either way and are created
+	// once per trial.
+	KeyValueArrHashed bareHolder, emptyHolder;
+	MapArr bareLinked, bareRegular, bareChm;
+	MapArr emptyLinked, emptyRegular, emptyChm;
+	KeyValueArrHashed readHolder;
+	KeyValueArrHashed bareReadHolder;
+	MapArr readLinked, readRegular, readChm;
+
+	@Setup( org.openjdk.jmh.annotations.Level.Trial )
+	public void empty() {
+		// read-side targets: nothing ever inserts, so these stay empty for the whole trial
+		readHolder = new KeyValueArrHashed( 16 );
+		readHolder.bind();
+		bareReadHolder = new KeyValueArrHashed( 16 );   // never bound: the construction-time read path
+		readLinked = new MapArr( 16, false, MapArr.Shape.LINKED );
+		readLinked.bind();
+		readRegular = new MapArr( 16, false, MapArr.Shape.REGULAR );
+		readRegular.bind();
+		readChm = new MapArr( 16, false, MapArr.Shape.CHM );
+		readChm.bind();
+	}
+
+	/** Write-side targets, recreated per iteration so "empty" is true for the whole measurement, not just first n. */
+	@Setup( org.openjdk.jmh.annotations.Level.Iteration )
+	public void refreshEmpty() {
+		bareHolder = new KeyValueArrHashed( 16 );
+		bareLinked = new MapArr( 16, false, MapArr.Shape.LINKED );
+		bareRegular = new MapArr( 16, false, MapArr.Shape.REGULAR );
+		bareChm = new MapArr( 16, false, MapArr.Shape.CHM );
+		emptyHolder = new KeyValueArrHashed( 16 );
+		emptyHolder.bind();
+		emptyLinked = new MapArr( 16, false, MapArr.Shape.LINKED );
+		emptyLinked.bind();
+		emptyRegular = new MapArr( 16, false, MapArr.Shape.REGULAR );
+		emptyRegular.bind();
+		emptyChm = new MapArr( 16, false, MapArr.Shape.CHM );
+		emptyChm.bind();
+	}
+
+	/**
+	 * The unbound read: `bareReadHolder` is never bound, so this is the path a scope under construction uses. It is
+	 * separate from `readHolder` (bound) so the pair cannot be confused - an earlier edit had `missBare` reading the
+	 * bound holder while `missReadHolder` read the unbound one, which measured each cell under the other's name.
+	 */
+	@Benchmark
+	public Object missBare() {
+		return bareReadHolder.get( miss() );
+	}
+
+	/** The same miss on a PUBLISHED holder: the seqlock validate-and-retry path, which `missBare` does not pay. */
+	@Benchmark
+	public Object missReadHolder() {
+		return readHolder.get( miss() );
+	}
+
+	@Benchmark
+	public Object missEmptyPhase2() {
+		return readHolder.get( miss() );
+	}
+
+	@Benchmark
+	public Object missEmptyLinked() {
+		return readLinked.get( miss() );
+	}
+
+	@Benchmark
+	public Object missEmptyRegular() {
+		return readRegular.get( miss() );
+	}
+
+	@Benchmark
+	public Object missEmptyChm() {
+		return readChm.get( miss() );
+	}
+
+	@Benchmark
+	public void putBare() {
+		bareHolder.put( hit(), 1 );
+	}
+
+	@Benchmark
+	public void putEmptyPhase2() {
+		emptyHolder.put( hit(), 1 );
+	}
+
+	/** The same write on an empty map. A no-op re-put of an existing key, so both arms rewrite a present key. */
+	@Benchmark
+	public void putEmptyLinked() {
+		emptyLinked.put( hit(), 1 );
+	}
+
+	@Benchmark
+	public void putEmptyRegular() {
+		emptyRegular.put( hit(), 1 );
+	}
+
+	@Benchmark
+	public void putEmptyChm() {
+		emptyChm.put( hit(), 1 );
+	}
+
 	/** The cost the hash array pays per append: one extra hash store, and a hash array copy on growth. */
 	@Benchmark
 	public void putPhase2() {

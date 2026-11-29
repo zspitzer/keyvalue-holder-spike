@@ -1,6 +1,6 @@
 # keyvalue-holder-spike
 
-Model of `KeyValueHolder` — a scope publishing its own `[key, value]` array instead of migrating into a `LinkedHashMap` and wrapping it, so `setBind( true )` becomes a flag flip. Companion to the spec `lucee-projects/runtime/scope-pool/bindable-scopes-without-conversion.md`. Plain Java, no Lucee dependency: this isolates the data structure, the same way `../array-sync-reads` isolated `ArrayImpl` for LDEV-6811.
+Model of `KeyValueHolder` — a scope publishing its own `[key, value]` array instead of migrating into a `LinkedHashMap` and wrapping it, so `setBind( true )` becomes a flag flip. Plain Java, no Lucee dependency: this isolates the data structure, the same way `../array-sync-reads` isolated `ArrayImpl` for LDEV-6811.
 
 The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike: a parallel `long[] hashes` written before the pair store and scanned branch-free, seqlock read with an epoch re-check after the acquire loads (`ArrayImpl.java:166-177`), `VarHandle.storeStoreFence()` after going odd (`:585-586`), growth that swaps the arrays inside the same `Holder` while unpublished and publishes a new one once bound (`KeyValueHolder.resize`), an instance growth floor (`capacity`, or 8 for a lazy start), lazy writer lock (`:120-124`), and a `Key` that caches its hash instead of recomputing one per lookup. The post-port fixes — the `fill()` fence and the middle-shift discipline — are what the 2026-10-30 ARM runs caught, so they are carried here from the start.
 
@@ -37,8 +37,8 @@ The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike:
 | `SizingBench.ensureCapacityOnPooled` | the pool-borrow path: `reset()` then raise capacity — the grow-only ratchet, which is why reset should shrink |
 | `IteratorBench.entryHolder` vs `entryLinked` vs `keysArray` | the walk a bound scope hands to `for-in` / `structEach`: one reused `Entry`, one validated `getAtPair` per step. The bar is `LinkedHashMap`, which hands back the live `Node` and allocates nothing |
 | `SizingBench.resetThenFill` vs `freshThenFill` | pool reuse vs a fresh scope |
-| `SizingBench.putScan` vs `putBlind` vs `putBlindToggled` vs `putBlindOnPooled` | phase 6 gate: does removing the duplicate scan pay, and does a `setPutBlind` flag cost more than the scan saves? |
-| `SizingBench.templateCopy` | phase 6 item 5: a template of prebuilt keys/hashes copied per call, then values written by slot index |
+| `SizingBench.putScan` vs `putBlind` vs `putBlindToggled` vs `putBlindOnPooled` | does removing the duplicate scan pay, and does a `setPutBlind` flag cost more than the scan saves? |
+| `SizingBench.templateCopy` | a template of prebuilt keys/hashes copied per call, then values written by slot index |
 | `SizingBench.presizedDirectFill` vs `templateCopyLinked` | the **map** control. `presizedDirectFill` is the production shape — a fresh map sized so it never rehashes, filled once, no template. `templateCopyLinked` clones a template map, which nobody does, so it is secondary. Both pay `Key.hashCode()` per entry where the holder pays one cached `long`, so neither is a fair "template" comparison against `templateCopy` |
 | `SizingBench.templateCopyWithDistinctKeys` | the template holds its own `Key` instances, so the fill must not consult a key cache. Tracks `templateCopy` if identity is structural |
 | `SizingBench.templateCopyWithBuild` | the amortisation question: build the template inside the op, so `templateCopyWithBuild − templateCopy` is the one-time build cost and `B / ( putScan − templateCopy )` is the call count at which caching pays |
@@ -61,8 +61,8 @@ The model follows the **shipped 9.0 holder and `KeyImpl`**, not the older spike:
 > presize and pooled cell sized to the *pair count* (`new KeyValueArrHashed( occupancy )`), which no shipped site does. The
 > "exact sizing ties with the scan" conclusion was built on it and had to be withdrawn.
 >
-> **Deliberately not pinned by a test.** Drift here is expected — changing the sizing implementation is the whole point of the
-> phase. What must not happen is drift that goes unnoticed. So: **record the capacities a capture actually used**, put them next
+> **Deliberately not pinned by a test.** Drift here is expected — changing the sizing implementation is a legitimate thing to
+> do. What must not happen is drift that goes unnoticed. So: **record the capacities a capture actually used**, put them next
 > to the numbers, and re-read them whenever `ArgumentImpl` changes. A capacity appearing next to a figure is the provenance;
 > a figure without one is a number whose formula nobody can reconstruct.
 >
@@ -106,7 +106,7 @@ These produce the captures above. They print a self-describing banner (host, JDK
 before any number, so a capture can be re-read against a later host or a changed impl.
 
 ```sh
-ci/jmh-grid.sh quick     # the phase 6 threshold sweep: putScan/putBlind/templateCopy/presize*/emptyArgScope*
+ci/jmh-grid.sh quick     # the construction threshold sweep: putScan/putBlind/templateCopy/presize*/emptyArgScope*
 ci/jmh-grid.sh full      # same, -f 1 -wi 3 -i 5 -w 500ms -r 500ms. ~9 min
 ci/n-series.sh quick     # one put/get against a holder holding n, bound and unbound. occupancy 0..1000
 ci/shapes.sh get         # the holder vs CHM / LinkedHashMap sync / HashMap sync, reads
@@ -187,7 +187,7 @@ java -XX:-UseSuperWord -jar target/benchmarks.jar -f 2 -wi 3 -i 5 "SizingBench.p
 
 **A wash on 25 and off-ahead on 27.** `put` reached C2 in every arm.
 
-That contradicts the **~72%** cost of `-XX:-UseSuperWord` the phase 6 spec carries. **The 72% does not reproduce here**, on either JDK, on the widest vector hardware in the program — and it is the number item 1's threshold is derived from. Until it is re-established on the dino host (and re-checked on a *hit scan*, which is what it was originally measured on — a fill averages n/2 compares, which may be the whole explanation), item 1's ≤64-key flat curve and its ~n=10 crossover are **unfounded on this evidence**.
+That contradicts the **~72%** cost of `-XX:-UseSuperWord` recorded elsewhere, and **the 72% does not reproduce here**, on either JDK, on the widest vector hardware in the program — and it is the number the blind-append threshold is derived from. Until it is re-established on another host (and re-checked on a *hit scan*, which is what it was originally measured on — a fill averages n/2 compares, which may be the whole explanation), the ≤64-key flat curve and the ~n=10 crossover are **unfounded on this evidence**.
 
 ### Order of operations
 
@@ -202,7 +202,7 @@ That contradicts the **~72%** cost of `-XX:-UseSuperWord` the phase 6 spec carri
 - **One holder, one thread.** A `KeyValueArrHashed` mutated inside a `@Benchmark` must live on a `@State( Scope.Thread )` subtype. On a `Scope.Benchmark` instance every field access goes through JMH's synchronized wrapper, and threads contend on the same holder. Both were real bugs here: `cursor` cost **10 ns per get** (10.6 → 0.6 once moved), and the toggle pair's ~2% delta was smaller than the contention it was measured through.
 - **`bh.consume()` once, after the loop.** Inside the fill loop it adds ~1.5–2 ns/iter and flattens exactly the curve being measured.
 - **`@State( Scope.Benchmark )` for immutable inputs only** — keys, templates, the prebuilt bound holder. Anything written goes in `Scratch`.
-- **One-op cells cannot resolve sub-ns work** (`*Only`, register 21). Retired; use same-`n` comparisons.
+- **One-op cells cannot resolve sub-ns work** (`*Only`). Retired; use same-`n` comparisons.
 ## jcstress shapes
 
 | Test | What it must never show |
@@ -217,7 +217,7 @@ That contradicts the **~72%** cost of `-XX:-UseSuperWord` the phase 6 spec carri
 | `ResetVsGet` | a null value under a count that still advertises it. **Currently observed** at 0.19-3.13% on x86, which is the unguarded `reset()` on a published holder: the guard lives in `ScopeFactory.recycle`'s `isBind()`, not in `reset()` |
 | `ConvertVsPut` | a write racing a conversion **being dropped**. `putLocked` returns on `x.map != null` without writing; the arm's assertion is an `@Arbiter` so it only judges the settled state |
 
-**The gap: a walk, not a read.** `IteratorPairVsDelete` does one `getAtPair( 1 )` against a delete, which proves a *single* slot is read inside one epoch window. Phase 5's Verification asks for something else — a **`for-in` over a holder while another thread `structDelete`s**, where the reader steps slot to slot and compaction shifts the pairs underneath it. That is step-to-step consistency across a walk, and **no arm here covers it**. Neither does `BlindAppendVsPublish`, which races an append against `publish()`.
+**The gap: a walk, not a read.** `IteratorPairVsDelete` does one `getAtPair( 1 )` against a delete, which proves a *single* slot is read inside one epoch window. The shape this testbed does **not** cover is a **`for-in` over a holder while another thread `structDelete`s**, where the reader steps slot to slot and compaction shifts the pairs underneath it. That is step-to-step consistency across a walk, and **no arm here covers it**. Neither does `BlindAppendVsPublish`, which races an append against `publish()`.
 
 **Any new arm needs a runner with at least as many cores as it has `@Actor`s.** Short of threads, jcstress prints `N actors: No scheduling is possible, these tests would not run` and **exits clean** — so a dropped arm and a clean arm look identical. Every run before 2026-11-29 silently skipped `BlindAppendVsPublish` (3 actors) on a 2-core runner. `ci/jcstress.sh` asserts the arm count for this reason; keep that check when adding one.
 
@@ -225,7 +225,7 @@ ARM runs go on GitHub's `ubuntu-24.04-arm` and `ubuntu-24.04` runners, the same 
 
 ## Results
 
-Nothing shipped-measured yet. (Phase 6 cells were added 2026-11-28 — see the gate table below.) Partial smoke on the rewritten model (`smoke-jcs`, `-f 1 -fsm 1 -iters 5`, 2026-11-27): every arm 0% on forbidden outcomes except `ResetVsGet`, which showed `null` at 0.19-3.13% across all 14 forks. `IteratorPairVsDelete` failed pre-test with `NotSerializableException: bench.Key` — the reader stored a `Key` instance in `LL_Result`; it now records the key name, so pair atomicity is still unmeasured. A sanity run across all 11 arms returns RC=0 with no pre-test errors, so the suite is structurally sound.
+Nothing shipped-measured yet. (The construction cells were added 2026-11-28 — see the gate table below.) Partial smoke on the rewritten model (`smoke-jcs`, `-f 1 -fsm 1 -iters 5`, 2026-11-27): every arm 0% on forbidden outcomes except `ResetVsGet`, which showed `null` at 0.19-3.13% across all 14 forks. `IteratorPairVsDelete` failed pre-test with `NotSerializableException: bench.Key` — the reader stored a `Key` instance in `LL_Result`; it now records the key name, so pair atomicity is still unmeasured. A sanity run across all 11 arms returns RC=0 with no pre-test errors, so the suite is structurally sound.
 
 ### Iterator reuse (`iterator.txt`, 2026-11-27, `-f 2 -i 2`, Java 21)
 
@@ -238,7 +238,7 @@ Nothing shipped-measured yet. (Phase 6 cells were added 2026-11-28 — see the g
 
 The reused `Entry` allocates nothing at every size (`gc.count` ~ 0), which is the LinkedHashMap parity bar met — `entryLinked` hands back the live `Node` and also allocates nothing. The holder walks 1.21-1.52x slower than the linked map, which is the epoch re-validation per step; it costs less than `keysArray` allocates, and `keysArray` is slower than the holder at 1 and 8 while paying 24-216 B/op for the key array.
 
-### Phase 6 gate (`phase6.txt`, 2026-11-28, JDK 25.0.5, `-p occupancy=0,1,4,13,50 -f 2 -wi 3 -i 3`)
+### The construction gate (`phase6.txt`, 2026-11-28, JDK 25.0.5, `-p occupancy=0,1,4,13,50 -f 2 -wi 3 -i 3`)
 
 | occ | `putScan` | `putBlind` | Δ blind | `templateCopy` | Δ template | `templateCopyLinked` |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -261,7 +261,7 @@ One clean result fell out: `putBlindOnPooled` at n=0/1 (6.3 / 13.7) beats `putBl
 
 Two commits landed on `LDEV-7005-bindable-scopes` after the model was last checked against it. Neither changes a cell, both change what the model is standing in for:
 
-- **`ea6533ff06` — an ordered map keeps order through an empty bind.** `MapBackend.sync()` now guards `if ( !ordered && map.isEmpty() )`, so an **ordered** map always reaches `Collections.synchronizedMap`. Before it, an empty ordered scope binding for the first time took the concurrent-map branch and silently lost its type. The model's `MapArr.LINKED` shape was already the wrapped form, so the cells were measuring the *correct* arm while production was not. **The monitor is kept deliberately** — removing it is the linked-holder bind, phase 7 §4, with its own A/B.
+- **`ea6533ff06` — an ordered map keeps order through an empty bind.** `MapBackend.sync()` now guards `if ( !ordered && map.isEmpty() )`, so an **ordered** map always reaches `Collections.synchronizedMap`. Before it, an empty ordered scope binding for the first time took the concurrent-map branch and silently lost its type. The model's `MapArr.LINKED` shape was already the wrapped form, so the cells were measuring the *correct* arm while production was not. **The monitor is kept deliberately** — removing it is the linked-holder bind, which needs its own A/B.
 - **`KeyValueHolder.java:401` still drops a write** that races a conversion. The model is fixed and `ConvertVsPut` is `[OK]`; core is not. Do not read the model's clean arm as evidence about Lucee.
 
 ### Per-put isolation (`putonly2.txt`, 2026-11-28, `-p occupancy=0,13,50 -f 2 -wi 3 -i 3`)
@@ -288,7 +288,7 @@ Two commits landed on `LDEV-7005-bindable-scopes` after the model was last check
 
 **Superseded — this run overstated the cost.** A third run in the combined grid (`round2-grid.txt`, n=50: **425.9 ± 7.5** toggle vs **423.1 ± 15.0** no toggle, **+2.8 ns ≈ +0.06 ns/put**) puts the delta inside the overlapping error bars. Run 2's ±29.8 bar never excluded zero. **Three runs, three answers: +0.18, +0.65, +0.06 ns/put.** The honest reading is that the toggle is **below ~0.7 ns/put and has never reproduced as a consistent figure** — it is within noise of free, not 7.8% of the fill. Below n≈13 it measures as zero on every run because the branch is not what those fills spend time on.
 
-The current conclusion lives in `kv-phase-6-putBlind.md` → *The toggle*; this repo carries the raw numbers.
+The toggle's cost has never reproduced as a consistent figure; this repo carries the raw numbers and nothing here decides it.
 ### JDK 25 vs 27, same host, same hardware (`jdk25-grid.txt` / `jdk27-grid.txt`, 2026-11-29)
 
 `-f 2 -wi 3 -i 5`, 500 ms iterations, AverageTime, ns/op. **25.0.5.1+2** vs **27.0.1.0.2+1**, both Temurin, both reporting `UseAVX=3`/`MaxVectorSize=64`/`UseSuperWord=true` so the arms are comparable. Rebuilt cells (`Scratch`, `presizedDirectFill`) — this is **not** comparable to capture 1 above, which used the broken `Scope.Benchmark` state.
@@ -320,7 +320,7 @@ The current conclusion lives in `kv-phase-6-putBlind.md` → *The toggle*; this 
 **Three things this settles:**
 
 1. **The threshold is not a C2-version property.** Every n=13 and n=50 cell is identical inside the bars. Templates are mildly better on 27 at small `n` (−12% at 4, −8% at 13), not enough to move a crossover.
-2. **Exact sizing does not beat the blind path.** `presizeExact` ≡ `putScan` on both JDKs (639 vs 658 on 25; 634 vs 662 on 27) — same code path, correctly presized, so that equality is the harness agreeing with itself. **`putBlind` is −41% below both at n=50.** The phase 3 smoke's "501.0 vs 569.4" did not reproduce.
+2. **Exact sizing does not beat the blind path.** `presizeExact` ≡ `putScan` on both JDKs (639 vs 658 on 25; 634 vs 662 on 27) — same code path, correctly presized, so that equality is the harness agreeing with itself. **`putBlind` is −41% below both at n=50.** The earlier smoke's "501.0 vs 569.4" did not reproduce.
 3. **The harness sanity check holds.** Five cells spanning 4× in cost, two JDKs, and the two that *should* agree do agree within 3%.
 
 ### Resize allocation (`growth.txt`, same flags)
@@ -371,7 +371,7 @@ one across fork threads would measure the epoch cache line bouncing, not the seq
    different cell**, not this measurement - do not read these columns as contradicting it, read them as the missing shape.
 2. **A bound read costs about one extra scan of nothing.** `getHitAtNBound` tracks `getHitAtN` closely (8.52 vs 6.38 at
    n=13, 75.72 vs 78.31 at n=1000), so the seqlock and its fence are a small fixed addition, not a multiplier. That is the
-   good news for phase 6's publication story.
+   good news for the publication story.
 3. **A bound WRITE is dominated by the lock, not the scan.** `putHitAtNBound` is **22.36 ns at n=0**, where there is
    nothing to scan, against `putHitAtN`'s 3.50 - **6.4x**. It then stays nearly flat (22.4 → 30.6) all the way to n=50
    while the unbound put climbs 3.5 → 9.7. Two different curves: the unbound write is scan-bound and scales with n, the
@@ -427,7 +427,7 @@ at all. So this column is `putLocked`, and `putLocked` is dominated by the seqlo
 
 > **The trap in this table.** A reader who sees "the holder is slower at every n" and stops is reading the **published**
 > path. Scope population happens *before* publication — that is exactly what `putBlind`/`put` on an unpublished holder
-> measures, and where every item in phase 6 wins. Binding is the end of construction, not the steady state of it. This table
+> measures, and where every construction win lands. Binding is the end of construction, not the steady state of it. This table
 > is the price side of the "populate before publish" rule, and it is the first measurement that puts a number on it.
 
 

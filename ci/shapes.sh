@@ -18,10 +18,18 @@
 # Read as: the wall is where the holder stops winning. Below it the holder's O(n) scan beats a map's O(1) probe
 # because n is small and the probe costs a hash; above it the map wins and the scan never will.
 #
-#   ci/shapes.sh quick    # -f 1 -wi 2 -i 3 -w 300ms -r 300ms  (~4 min for the full sweep)
+# MISS IS THE OTHER HALF, and `get` selects it. `scanMiss*`, `missBare*` and `missEmpty*` existed in the jar from the
+# start and none of them was ever in this filter, so a miss against a populated holder, and a lookup against an EMPTY
+# target, both had no capture. Empty is the shape a scope's first read happens in, and miss is the shape of
+# `structKeyExists`/`IsDefined` and of `UndefinedImpl.get`'s cascade, which probes arguments on every unscoped name.
+# `empty` is the ordinary path and it needs no `-p size` - the target is empty at every n.
+#
+#   ci/shapes.sh quick    # -f 1 -wi 2 -i 3 -w 300ms -r 300ms  (~4 min for the hit sweep)
 #   ci/shapes.sh full     # -f 2 -wi 3 -i 5 -w 500ms -r 500ms
 #   ci/shapes.sh put      # quick, put cells only
-#   ci/shapes.sh get      # quick, get cells only
+#   ci/shapes.sh get      # quick, hit AND miss at every n
+#   ci/shapes.sh miss     # quick, miss cells only
+#   ci/shapes.sh empty    # quick, the empty-target cells, no size sweep
 
 set -euo pipefail
 
@@ -30,7 +38,9 @@ JAR="${JAR:-target/benchmarks.jar}"
 SWEEP="${SWEEP:-13,30,50,64,128,256,500,1000}"
 JVM_FLAGS="${JVM_FLAGS:-}"
 
-GET='scanHit(Phase2|Linked|Regular|Chm)$'
+GET='scan(Hit|Miss)(Phase2|Linked|Regular|Chm)$'
+MISS='scanMiss(Phase2|Linked|Regular|Chm)$'
+EMPTY='(miss(Bare|Empty(Phase2|Linked|Regular|Chm))|put(Bare|Empty(Phase2|Linked|Regular|Chm)))$'
 PUT='put(Phase2|Linked|Regular|Chm)$'
 
 case "$MODE" in
@@ -38,7 +48,9 @@ case "$MODE" in
 	full)  F=2; WI=3; I=5; W=500ms; R=500ms; CELLS="ScanBench.($GET|$PUT)" ;;
 	put)   F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$PUT" ;;
 	get)   F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$GET" ;;
-	*)     echo "unknown mode '$MODE' (quick|full|put|get)" >&2; exit 1 ;;
+	miss)  F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$MISS" ;;
+	empty) F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$EMPTY"; NO_SIZE=1 ;;
+	*)     echo "unknown mode '$MODE' (quick|full|put|get|miss|empty)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
@@ -51,11 +63,16 @@ echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || echo '?')"
 echo "# java=$(java -version 2>&1 | head -1)"
 echo "# vector_flags=$(java $JVM_FLAGS -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E '^( *)intx MaxVectorSize|^( *)bool UseSuperWord|^( *)intx UseAVX' | awk '{print $2 "=" $4}' | tr '\n' ' ')"
 echo "# jvm_flags=${JVM_FLAGS:-<none>}"
-echo "# sweep=$SWEEP"
+echo "# sweep=${NO_SIZE:+<none: empty target>}${NO_SIZE:-$SWEEP}"
 echo "# cells=$CELLS"
 echo "# forks=$F warmup=$WI x $W, measure=$I x $R"
 echo
 
-java $JVM_FLAGS -jar "$JAR" "$CELLS" \
-	-p "size=$SWEEP" \
-	-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R"
+if [ -n "${NO_SIZE:-}" ]; then
+	java $JVM_FLAGS -jar "$JAR" "$CELLS" \
+		-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R"
+else
+	java $JVM_FLAGS -jar "$JAR" "$CELLS" \
+		-p "size=$SWEEP" \
+		-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R"
+fi
