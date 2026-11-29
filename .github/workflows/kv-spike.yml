@@ -323,7 +323,11 @@ jobs:
             } >> "$S"
           fi
 
-          echo "wrote $S"
+          # $GITHUB_STEP_SUMMARY is a file, but GitHub consumes it when the job ends, so the
+          # interpreted table only exists in the run page. Copy it into the artifact to read it locally.
+          cp "$S" summary.md 2>/dev/null || true
+          echo "wrote $S and summary.md"
+
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -334,6 +338,8 @@ jobs:
             summary.txt
             grid.txt
             gate.txt
+            summary.md
+            *.txt
             *-shard*.json
             profile.txt
             profile/
@@ -470,7 +476,11 @@ jobs:
             } >> "$S"
           fi
 
-          echo "wrote $S"
+          # $GITHUB_STEP_SUMMARY is a file, but GitHub consumes it when the job ends, so the
+          # interpreted table only exists in the run page. Copy it into the artifact to read it locally.
+          cp "$S" summary.md 2>/dev/null || true
+          echo "wrote $S and summary.md"
+
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -481,6 +491,8 @@ jobs:
             summary.txt
             grid.txt
             gate.txt
+            summary.md
+            *.txt
             *-shard*.json
             profile.txt
             profile/
