@@ -42,6 +42,14 @@ on:
         type: choice
         options: [ 'off', 'quick', 'full' ]
         default: 'quick'
+      gate:
+        # The phase 6 holder gates, run through ci/gate.sh so the runner, the cell filter and the
+        # host header are the same ones the desktop run uses. Ratios only: a shared runner cannot
+        # resolve absolute ns, and a sharded run inflates them by 3-18% while preserving ratios.
+        description: 'Run a phase 6 gate leg (ratios only, sharded 4)'
+        type: choice
+        options: [ 'off', 'stride2', 'mask', 'miss', 'overwrite', 'shape' ]
+        default: 'off'
       superword:
         # The A/B that turns the n=50 arch difference into an explanation instead of a delta.
         # putScan is the vectorised cell, putBlind is not, so disabling SuperWord is predicted to
@@ -155,6 +163,16 @@ jobs:
             export JVM_FLAGS="${JVM_FLAGS:-} -XX:MaxVectorSize=${{ inputs.maxvector }}"
           fi
           bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: phase 6 gate (ratios only)
+        if: ${{ inputs.gate != 'off' }}
+        run: |
+          set -euo pipefail
+          # ci/gate.sh takes the cell regex positionally and writes its own host header into the
+          # capture, so this capture is comparable to a desktop one. Sharded: iteration evidence,
+          # not a decision.
+          TAG=ci-${{ inputs.gate }} SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
       - name: profile the scan (why does putScan degrade with n)
@@ -295,6 +313,8 @@ jobs:
             jcstress.txt
             summary.txt
             grid.txt
+            gate.txt
+            ci-*-shard*.json
             profile.txt
             profile/
             jmh-smoke.txt
@@ -350,6 +370,17 @@ jobs:
           fi
           bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
           test "${PIPESTATUS[0]}" -eq 0
+
+      - name: phase 6 gate (ratios only)
+        if: ${{ inputs.gate != 'off' }}
+        run: |
+          set -euo pipefail
+          # ci/gate.sh takes the cell regex positionally and writes its own host header into the
+          # capture, so this capture is comparable to a desktop one. Sharded: iteration evidence,
+          # not a decision.
+          TAG=ci-${{ inputs.gate }} SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          test "${PIPESTATUS[0]}" -eq 0
+
 
       - name: profile the scan (why does putScan degrade with n)
         if: ${{ inputs.profile }}
@@ -426,6 +457,8 @@ jobs:
             jcstress.txt
             summary.txt
             grid.txt
+            gate.txt
+            ci-*-shard*.json
             profile.txt
             profile/
             jmh-smoke.txt

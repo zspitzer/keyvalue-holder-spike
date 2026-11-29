@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# The gate runner: one cell set, fixed flags, a host header, and a baseline to diff against.
+#
+# Why this exists rather than typing `java -jar target/benchmarks.jar ...` each time. A phase like 6 re-runs the same
+# cells over and over - before a change, after a change, again on another host. Every hand-typed run drifts: fork
+# count, iteration count, the size sweep, and the cell filter all change between runs, and then two captures are not
+# the same measurement. The doc's rule is "same cells, same host, same session"; this makes that mechanical instead
+# of remembered.
+#
+# Two arms, deliberately different costs:
+#
+#   ci/gate.sh smoke     -f 1 -wi 2 -i 3   (~40s)  direction only. Tells you which way a change moved, not how far.
+#   ci/gate.sh gate      -f 3 -wi 3 -i 8   (~7 min) a decision. Run this when a conclusion hangs on the numbers.
+#
+# Run `smoke` repeatedly while iterating. Run `gate` once per decision. Never make a decision from `smoke`.
+#
+# The header is not decoration. `Machine.java` says a capture with no vector line cannot be checked against another
+# host later, and the laptop captures in test-output/analysis/ have none - which is why the desktop re-run of the
+# stride-2 gate cannot be compared against them as they stand. The header pins the vector width, SuperWord, and
+# ArrayOperationPartialInlineSize, because the latter is a JVM flag this phase tests rather than a code change.
+#
+# Baselines live beside the capture. `gate` writes analysis/<name>.txt and keeps analysis/<name>-baseline.txt as the
+# copy of the last accepted numbers, so "before/after" is a diff of two files rather than re-reading a 36KB capture.
+#
+#   ci/gate.sh smoke                 # smoke on the default cell set
+#   ci/gate.sh gate                  # gate on the default cell set
+#   ci/gate.sh gate stride2          # the item 5 layout gate
+#   ci/gate.sh baseline stride2      # copy the current capture into the baseline
+#   JMH_FLAGS=-XX:ArrayOperationPartialInlineSize=64 ci/gate.sh gate stride2
+#   TAG=desktop-stride2 ci/gate.sh gate stride2
+
+set -euo pipefail
+
+ARM="${1:-gate}"
+GATE="${2:-stride2}"
+JAR="${JAR:-target/benchmarks.jar}"
+TAG_SRC="${TAG:-}"
+OUT="${OUT:-test-output/analysis}"
+JVM_FLAGS="${JMH_FLAGS:-}"
+
+case "$ARM" in
+	smoke)   F=1; WI=2; I=3; W=300ms; R=300ms ;;
+	gate)    F=3; WI=3; I=8; W=500ms; R=500ms ;;
+	baseline) OUT_COPY=1 ;;
+	*) echo "unknown arm '$ARM' (smoke|gate|baseline)" >&2; exit 1 ;;
+esac
+
+# The cell sets. Each is one question, and the filter is positional: JMH takes the regex as an argument, not as
+# `-re`/`-regex`, and neither exists. A filter typed through cmd.exe also splits on the `|`, so this runs java from
+# bash directly.
+case "$GATE" in
+	stride2) CELLS='ShapeBench\.(getHitHolderBare|getHitHolderSameInstance|getHitStride2Distinct|getHitStride2Same|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
+	mask)    CELLS='ShapeBench\.getHitHolderBare$'; SWEEP=5,8,13,30,50 ;;
+	miss)    CELLS='ShapeBench\.(getMissHolderBare|getMissHolderBound|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
+	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape)" >&2; exit 1 ;;
+esac
+
+if [ ! -f "$JAR" ]; then
+	echo "no $JAR - run 'mvn -B -q -DskipTests package' first" >&2
+	exit 1
+fi
+
+mkdir -p "$OUT"
+
+if [ "${OUT_COPY:-}" = 1 ]; then
+	# the baseline is a copy of the last accepted gate capture, not of an arm named `baseline`
+	src="$OUT/${TAG_SRC:-$GATE-gate}.txt"
+	[ -f "$src" ] || { echo "no capture at $src" >&2; exit 1; }
+	cp "$src" "$OUT/$GATE-baseline.txt"
+	echo "baseline: $OUT/$GATE-baseline.txt"
+	exit 0
+fi
+
+TAG="${TAG_SRC:-$GATE-$ARM}"
+CAPTURE="$OUT/$TAG.txt"
+{
+	echo "# ci/gate.sh arm=$ARM gate=$GATE"
+	echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || echo '?')"
+	echo "# java=$(java -version 2>&1 | head -1)"
+	echo "# cpu=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' || echo '?')"
+	echo "# vector_flags=$(java $JVM_FLAGS -XX:+UnlockDiagnosticVMOptions -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E '^( *)intx MaxVectorSize|^( *)bool UseSuperWord|^( *)int UseAVX|^( *)intx ArrayOperationPartialInlineSize' | awk '{print $2 "=" $4}' | tr '\n' ' ')"
+	echo "# jvm_flags=${JVM_FLAGS:-<none>}"
+	echo "# sweep=$SWEEP"
+	echo "# cells=$CELLS"
+	echo "# shards=${SHARDS:-1}"
+	echo "# forks=$F warmup=$WI x $W, measure=$I x $R"
+	echo
+} | tee "$CAPTURE"
+
+# Sharding. A gate is bounded by cell count x iterations x fork startup, not by cores - JMH runs cells one after
+# another, single-threaded. `SHARDS=N` splits the alternation into N concurrent java invocations, which cuts wall
+# time roughly N-fold on a box with cores to spare. These cells are Scope.Thread and single-threaded, so shards do
+# not contend with each other; they do share memory bandwidth, so a sharded capture is only comparable to another
+# sharded capture. Shard for iteration, run unsharded for the decision.
+SHARDS="${SHARDS:-1}"
+
+if [ "$SHARDS" -gt 1 ]; then
+	# strip the class prefix and the wrapping group, leaving just the alternation
+	# strip the class prefix and the wrapping group, leaving just the alternation
+	LIST=${CELLS#*\(}
+	LIST=${LIST%\)*}
+	IFS='|' read -r -a CELL_ARR <<< "$LIST"
+	GROUP=$(( ( ${#CELL_ARR[@]} + SHARDS - 1 ) / SHARDS ))
+	PIDS=()
+	for (( i=0; i<SHARDS; i++ )) do
+		PART=""
+		for (( j=i*GROUP; j<(i+1)*GROUP && j<${#CELL_ARR[@]}; j++ )) do
+			PART="${PART:+$PART|}${CELL_ARR[$j]}"
+			done
+		[ -n "$PART" ] || continue
+		# concurrent JMH instances refuse each other's lock file by default
+		java $JVM_FLAGS -Djmh.ignoreLock=true -jar "$JAR" "ShapeBench\.($PART)\$" \
+			-p "size=$SWEEP" -f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R" \
+			-prof gc -rf json -rff "$OUT/$TAG-shard$i.json" > "$OUT/$TAG-shard$i.txt" 2>&1 &
+		PIDS+=( $! )
+	done
+	RC=0
+	for pid in "${PIDS[@]}"; do
+		wait "$pid" || RC=$?
+	done
+	for (( i=0; i<SHARDS; i++ )) do
+		[ -f "$OUT/$TAG-shard$i.txt" ] || continue
+		echo "# --- shard $i ---" >> "$CAPTURE"
+		grep -v '^# ' "$OUT/$TAG-shard$i.txt" >> "$CAPTURE"
+	done
+else
+	java $JVM_FLAGS -jar "$JAR" "$CELLS" \
+		-p "size=$SWEEP" \
+		-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R" \
+		-prof gc -rf json -rff "$OUT/$TAG.json" >> "$CAPTURE" 2>&1 || RC=$?
+fi
+RC=${RC:-0}
+echo "done. RC=$RC  $CAPTURE"
+if [ -f "$OUT/$GATE-baseline.txt" ]; then
+	echo "baseline: $OUT/$GATE-baseline.txt  (diff -u against $CAPTURE)"
+fi
+exit $RC

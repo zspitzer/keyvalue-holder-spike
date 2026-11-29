@@ -1,0 +1,93 @@
+# KV phase 6 — gate measurements
+
+The capture log for the holder's internals. One section per round: the host header as the capture recorded it, the flags, the table, and what the round established. Numbers live here, verdicts live in
+`lucee-projects/runtime/scope-pool/kv-phase-6-holder-internals.md`.
+
+Captures are produced by `ci/gate.sh` and land in `test-output/analysis/` (gitignored — this file is the record, the capture is the artifact). Run a round with:
+
+```sh
+TAG=<host>-<gate> SHARDS=<n> ./ci/gate.sh gate <gate>     # a decision: -f 3 -wi 3 -i 8
+TAG=<host>-<gate> SHARDS=<n> ./ci/gate.sh smoke <gate>    # direction: -f 1 -wi 2 -i 3
+./ci/gate.sh baseline <gate>                             # freeze the accepted capture
+```
+
+## The arms, and what each one is allowed to decide
+
+| arm | flags | wall on the 9950X3D | decides |
+| --- | --- | --: | --- |
+| `smoke` | `-f 1 -wi 2 -i 3` | ~18s sharded | direction only |
+| `gate` sharded | `-f 3 -wi 3 -i 8`, `SHARDS=4` | ~3 min | **ratios**, iteration |
+| `gate` unsharded | `-f 3 -wi 3 -i 8` | ~7 min | absolute numbers, the decision |
+
+Sharding runs N concurrent single-threaded JMH invocations. It cuts wall time about 2.5× at 4 shards rather than 4×, because fork startup and shared memory bandwidth eat the rest, and it **inflates absolute ns by 3–18%** while preserving ratios. Stride-2 against bare at n=5 is 0.48 unsharded and 0.51 sharded; at n=50 it is 1.16 and 1.17. So a sharded row may be compared to another sharded row, never to an unsharded one.
+
+## Round 1 — laptop gate, `stride2`, 2026-11-29 — **SUPERSEDED**
+
+`test-output/analysis/stride2-gate.txt`, `-f 2 -wi 3 -i 5`, JDK 25.0.5.1, x86 AVX-512, no host header in the capture. 10 samples/cell.
+
+| cell | n=5 | n=13 | n=50 |
+| --- | --: | --: | --: |
+| `getHitHolderBare` | 8.0 | 7.5 | 15.5 |
+| `getHitHolderSameInstance` | 7.4 | 6.9 | 21.0 |
+| `getHitStride2Distinct` | 7.3 | 7.7 | 23.8 |
+| `getHitStride2Same` | 4.6 | 8.6 | 19.8 |
+| `getMissStride2` | 6.6 | 12.4 | 42.6 |
+
+This is what the spec's "the answer is hybrid" was argued from. It is superseded by round 2, and two of its rows were never decidable: `getHitHolderSameInstance` at n=50 carries ±13.4 on a 21 ns score, and `getHitStride2Distinct` at n=5 carries ±3.8 on a 7.3 ns score. The sweep also lacks n=8 and n=30, which are the two sizes the size-tiered design turns on.
+
+## Round 2 — desktop gate, `stride2`, unsharded, 2026-11-29 — **decision**
+
+`test-output/analysis/desktop-stride2.txt`, `-f 3 -wi 3 -i 8`, sweep `5,8,13,30,50`, 24 samples/cell, 7m07s.
+
+```
+# host=x86_64 nproc=32
+# java=openjdk version "25.0.5.1" 2026-11-17 LTS
+# cpu= AMD Ryzen 9 9950X3D 16-Core Processor
+# vector_flags=ArrayOperationPartialInlineSize=0 MaxVectorSize=64 UseAVX=3 UseSuperWord=true
+# jvm_flags=<none>
+```
+
+| cell | n=5 | n=8 | n=13 | n=30 | n=50 |
+| --- | --: | --: | --: | --: | --: |
+| `getHitHolderBare` | 5.2 | 4.4 | 4.6 | 6.8 | 8.3 |
+| `getHitHolderSameInstance` | 4.8 | 3.8 | 4.2 | 6.2 | 8.5 |
+| `getHitStride2Distinct` | 2.5 | 3.1 | 3.9 | 6.7 | 9.6 |
+| `getHitStride2Same` | 2.5 | 3.1 | 3.9 | 6.6 | 9.7 |
+| `getMissStride2` | 3.7 | 4.6 | 6.0 | 10.5 | 17.6 |
+
+Error bars are ±0.1 to ±0.5 on all 24 cells, so nothing in this table is noise-limited.
+
+**What it established.**
+
+- The host is far faster than the laptop on the same cell: `getHitHolderBare` at n=50 is 8.3 against the laptop's 15.5. Absolute ns are host-bound, so no laptop figure in the spec may be quoted again without re-measuring.
+- Error bars collapsed against the laptop's ±1.2 to ±13.4. The laptop's "stride-2 loses at n=50 on both hit paths" was partly noise.
+- **Stride-2 wins hits at n=5, 8, 13 and 30** (0.48×, 0.72×, 0.86×, 0.97× against bare) and loses at n=50 (1.16×).
+- **Identity-first buys nothing on this host.** `getHitStride2Same` and `getHitStride2Distinct` track each other within 0.1 ns at every size, and `getHitHolderSameInstance` beats `getHitHolderBare` by less than 0.6 ns. The prize in stride-2 is dropping the `long[]`, not the identity branch — so the identity-first ordering item dies without needing the compiled-page same-instance count.
+
+## Round 3 — desktop gate, `miss`, sharded 4, 2026-11-29 — decision-grade direction, ratios only
+
+`test-output/analysis/desktop-miss-shard4.txt`, `-f 3 -wi 3 -i 8`, `SHARDS=4`, 24 samples/cell. Sharded, so read the ratios rather than the ns.
+
+| cell | n=5 | n=8 | n=13 | n=30 | n=50 |
+| --- | --: | --: | --: | --: | --: |
+| `getMissHolderBare` | 3.5 | 3.8 | 3.9 | 5.5 | 7.8 |
+| `getMissHolderBound` | 4.1 | 4.3 | 4.4 | 6.3 | 8.3 |
+| `getMissStride2` | 4.3 | 5.1 | 6.4 | 11.1 | 18.6 |
+
+**What it established.** The parallel `long[]` wins the miss at every size and the gap widens: 1.22× at n=5, 1.64× at n=13, 2.04× at n=30, **2.39× at n=50**. A miss is what `structKeyExists`, `IsDefined` and the unscoped-name cascade do, so it is not a rare path. The laptop's 42.64 against ~15 was the same direction with worse numbers.
+
+## Round 4 — desktop gate, `stride2`, sharded 4, 2026-11-29 — the sharding calibration
+
+`test-output/analysis/desktop-stride2-shard4.txt`, same flags as round 2 with `SHARDS=4`, 2m53s against round 2's 7m07s.
+
+| cell | n=5 | n=13 | n=50 | sharded / unsharded |
+| --- | --: | --: | --: | --: |
+| `getHitHolderBare` | 5.8 | 4.7 | 8.7 | +12% / +3% / +6% |
+| `getHitStride2Distinct` | 3.0 | 4.2 | 10.3 | +19% / +6% / +7% |
+| `getMissStride2` | 4.2 | 6.4 | 18.6 | +15% / +6% / +6% |
+
+Ratios survive the sharding; absolute ns do not. This is why the tiers above split at ratios rather than at fork count.
+
+## The verdict this log supports
+
+Deleting `long[] hashes` is **net-negative from n≈13 up**. Stride-2's hit win has already collapsed to 0.17 ns by n=30, while its miss costs 1.64× at n=13 and 2.04× at n=30. Only the n≤8 region pays, and there it pays because of the single-array layout, not because of identity-first. So item 5 closes as: keep the parallel `long[]`, and if anything is taken from stride-2 it is the small-n peel, not the layout swap.
