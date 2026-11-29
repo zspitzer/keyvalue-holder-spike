@@ -125,6 +125,19 @@ Run `46323080451`, sha `5a08351`, `mode=quick repeat=1`, 11m10s, both arches. Ca
 
 Host headers: arm `MaxVectorSize=16, ArrayOperationPartialInlineSize=16`; x86 `MaxVectorSize=32, UseAVX=2, ArrayOperationPartialInlineSize=0` — neither runner vectorises like the 9950X3D (`MaxVectorSize=64, UseAVX=3`). Both legs ran jcstress clean with the negative control firing on arm.
 
+## Round 7 — CI gate, `stride2`, sharded 4, JDK 27, `stress=off`, 2026-11-29 — repeatability, arm vs x86
+
+Run `46324499114`, sha `ac269b7`, both arches, the first ratios-only dispatch. The jobs went red on the `step summary` step only: with `stress=off` there is no `jcstress.txt` or `novalidate.txt`, and `pipefail` turned a `grep` on an absent transcript into an aborted step (exit 2). Fixed in `3f7d808` by reading an absent transcript as empty. The gate leg passed and the capture arrived named `r7-stride2.txt` with `r7-stride2-shard0..2` — the `TAG` export fix works, so CI captures now carry a round name like a desktop one.
+
+| n | round 6 arm | round 7 arm | round 6 x86 | round 7 x86 |
+| --: | --: | --: | --: | --: |
+| 5 | 0.59× | 0.60× | 0.77× | 0.47× |
+| 8 | 0.77× | 0.77× | 0.84× | 0.94× |
+| 13 | 0.98× | 0.98× | 0.97× | 1.25× |
+| 30 | 1.07× | 1.07× | 1.10× | 0.97× |
+| 50 | 1.26× | 1.27× | 1.45× | 1.25× |
+
+**Arm repeats to ±0.01×; x86 swings ~0.3× between rounds.** Same flags, same runner type, nothing changed in the jar. So the arm runner is the CI arch that produces quotable ratios and x86 is only the architecture control — an x86 CI number is not evidence, and a single x86 round cannot resolve a threshold. Round 8 dispatches arm alone for this reason.
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
