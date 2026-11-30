@@ -28,6 +28,8 @@
 #   ci/gate.sh baseline stride2      # copy the current capture into the baseline
 #   JMH_FLAGS=-XX:ArrayOperationPartialInlineSize=64 ci/gate.sh gate stride2
 #   KNOBS='-Dkv.plainHolds=true -Dkv.noCas=true' ci/gate.sh gate overwrite   # measure a knob shape, not the shipped one
+#   ci/gate.sh gate delete           # the delete baseline, and the A/B c3 gets priced against
+#   ci/gate.sh gate empty            # the empty-scope read: c5's miss and keys() cells
 #   TAG=desktop-stride2 ci/gate.sh gate stride2
 
 set -euo pipefail
@@ -63,8 +65,14 @@ case "$GATE" in
 	# what makes a miss cheap at large n.
 	bound100) CELLS='ShapeBench\.get(Hit|Miss)(HolderBound|LhmSync)$'; SWEEP=13,30,50,100 ;;
 	converted) CELLS='ShapeBench\.(getHitHolderConverted|getHitHmSync|getHitLhmSync|getMissHolderConverted|getMissHmSync|getMissLhmSync)$'; SWEEP=5,8,13,30,50 ;;
-	putmask) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare|putOverwriteHmSync|putOverwriteLhmSync)$'; SWEEP=5,8,13,30,50 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|putmask)" >&2; exit 1 ;;
+	# The delete baseline c3 is proposed against. Every arm deletes a present key and re-adds it, so the occupancy
+	# stays fixed and the shift cost is what moves between two captures of the same cell.
+	delete)  CELLS='ShapeBench\.delete(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
+
+	# c5's target: the read on a scope with nothing in it. `size` is irrelevant here - the read targets are
+	# trial-scoped and never written - so one sweep point is enough and keeps the leg short.
+	empty)   CELLS='ScanBench\.(missBare|missReadHolder|keysEmptyBound|keysEmptyBare)$'; SWEEP=13 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then

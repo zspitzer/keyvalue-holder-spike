@@ -38,6 +38,13 @@ public final class KeyValueArrHashed {
 	static final Object NOT_FOUND = new Object();
 
 	/**
+	 * c5: the shared empty key array. An empty scan touches no slot, so {@code count} is the whole snapshot - an
+	 * empty {@code keys()} returns this without allocating, without a fence, and without revalidating the epoch.
+	 */
+	static final Key[] EMPTY_KEYS = new Key[ 0 ];
+
+
+	/**
 	 * The marker a converted holder stores for a present {@code null}, so one {@code map.get} answers
 	 * absent-vs-present instead of probing twice. Nothing may put this into the pair arrays, and nothing
 	 * may hand it back to a caller: every map read unwraps it.
@@ -100,8 +107,6 @@ public final class KeyValueArrHashed {
 	// StoreLoad barrier on holds and viaLock, which only the thread that won OWNER.compareAndSet ever touches.
 	static final boolean NO_CAS = Boolean.getBoolean( "kv.noCas" );
 	static final boolean PLAIN_HOLDS = Boolean.getBoolean( "kv.plainHolds" );
-	/** Item 2 A/B on the write path: `-Dkv.putMask=true` gives `putLocked` the vectorised mask `get` already uses, above `n > 8`. */
-	static final boolean PUT_MASK = Boolean.getBoolean( "kv.putMask" );
 
 	private volatile Thread owner;
 	private int holds;
@@ -247,6 +252,8 @@ public final class KeyValueArrHashed {
 				continue;
 			}
 			int n = x.count;
+			// c5: an empty scope read touched no slot, so there is nothing to validate - skip the scan and the fence
+			if ( n == 0 ) return NOT_FOUND;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
 			Object found = NOT_FOUND;
@@ -282,6 +289,7 @@ public final class KeyValueArrHashed {
 				continue;
 			}
 			int n = x.count;
+			if ( n == 0 ) return NOT_FOUND;
 			// an out-of-range answer is validated too, so a mid-shift size transient never reads a hole
 			if ( index >= n ) {
 				if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return NOT_FOUND;
@@ -311,7 +319,9 @@ public final class KeyValueArrHashed {
 				Thread.onSpinWait();
 				continue;
 			}
-			if ( index >= x.count ) {
+			int n = x.count;
+			if ( n == 0 ) return NOT_FOUND;
+			if ( index >= n ) {
 				if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return NOT_FOUND;
 				continue;
 			}
@@ -345,6 +355,7 @@ public final class KeyValueArrHashed {
 				continue;
 			}
 			int n = x.count;
+			if ( n == 0 ) return false;
 			if ( index >= n ) {
 				if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return false;
 				continue;
@@ -368,6 +379,7 @@ public final class KeyValueArrHashed {
 		if ( x.map != null ) return keysFromMap( x.map );
 		if ( !published ) {
 			int n = x.count;
+			if ( n == 0 ) return EMPTY_KEYS;
 			Key[] out = new Key[n];
 			Object[] d = x.data;
 			for ( int i = 0; i < n; i++ ) out[i] = (Key) d[i * 2];
@@ -382,6 +394,7 @@ public final class KeyValueArrHashed {
 				continue;
 			}
 			int n = x.count;
+			if ( n == 0 ) return EMPTY_KEYS;
 			Object[] d = x.data;
 			Key[] out = new Key[n];
 			for ( int i = 0; i < n; i++ ) out[i] = (Key) ELEMENT.getAcquire( d, i * 2 );
@@ -594,28 +607,10 @@ public final class KeyValueArrHashed {
 			long[] hs = x.hashes;
 			Object[] d = x.data;
 			int hit = -1;
-			if ( PUT_MASK && n > 8 ) {
-				long mask = matchMask( hs, n, targetHash );
-				while ( mask != 0L ) {
-					int idx = Long.numberOfTrailingZeros( mask );
-					if ( key.equals( d[idx * 2] ) ) {
-						hit = idx;
-						break;
-					}
-					mask &= mask - 1L;
-				}
-				for ( int i = 64; hit < 0 && i < n; i++ ) {
-					if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-						hit = i;
-						break;
-					}
-				}
-			} else {
-				for ( int i = 0; i < n; i++ ) {
-					if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-						hit = i;
-						break;
-					}
+			for ( int i = 0; i < n; i++ ) {
+				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+					hit = i;
+					break;
 				}
 			}
 			if ( hit >= 0 ) {
@@ -721,28 +716,10 @@ public final class KeyValueArrHashed {
 		long[] hs = x.hashes;
 		Object[] d = x.data;
 		int hit = -1;
-		if ( PUT_MASK && n > 8 ) {
-			long mask = matchMask( hs, n, targetHash );
-			while ( mask != 0L ) {
-				int idx = Long.numberOfTrailingZeros( mask );
-				if ( key.equals( d[idx * 2] ) ) {
-					hit = idx;
-					break;
-				}
-				mask &= mask - 1L;
-			}
-			for ( int i = 64; hit < 0 && i < n; i++ ) {
-				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					hit = i;
-					break;
-				}
-			}
-		} else {
-			for ( int i = 0; i < n; i++ ) {
-				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					hit = i;
-					break;
-				}
+		for ( int i = 0; i < n; i++ ) {
+			if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+				hit = i;
+				break;
 			}
 		}
 		if ( hit >= 0 ) {

@@ -85,7 +85,7 @@ on:
         # resolve absolute ns, and a sharded run inflates them by 3-18% while preserving ratios.
         description: 'Run a phase 6 gate leg (ratios only, sharded 4)'
         type: choice
-        options: [ 'off', 'stride2', 'mask', 'miss', 'overwrite', 'shape', 'bound100', 'converted', 'putmask' ]
+        options: [ 'off', 'stride2', 'mask', 'miss', 'overwrite', 'shape', 'bound100', 'converted', 'delete', 'empty' ]
         default: 'off'
       tag:
         # Names the capture the same way a desktop round does (<round>-<gate>), so two dispatches

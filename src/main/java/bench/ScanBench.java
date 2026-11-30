@@ -209,6 +209,20 @@ public class ScanBench {
 		return readChm.get( miss() );
 	}
 
+	/**
+	 * c5's allocation question: does an empty scope's {@code keys()} return the shared empty array, or build one?
+	 * With {@code -prof gc} the {@code alloc.rate.norm} row is the answer - it should read 0 bytes.
+	 */
+	@Benchmark
+	public Key[] keysEmptyBound() {
+		return readHolder.keys();
+	}
+
+	@Benchmark
+	public Key[] keysEmptyBare() {
+		return bareReadHolder.keys();
+	}
+
 	@Benchmark
 	public void putBare() {
 		bareHolder.put( hit(), 1 );

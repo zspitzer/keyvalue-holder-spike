@@ -270,6 +270,62 @@ public class ShapeBench {
 	public void putOverwriteLhmSync() {
 		lhmSync.put( presentKey(), 1 );
 	}
+
+	// ---- delete ----
+	//
+	// A delete-only cell cannot be held at a fixed {@code n}: the target shrinks one key per invocation and the
+	// last thirds of the trial measure a compaction of length zero. So each arm deletes a present key and puts it
+	// straight back, which is the shape {@code ScanBench.removePhase2} already uses and the shape a scope that
+	// churns keys actually lives in. The number is therefore remove + one miss scan + one append - read the
+	// delete row against its own baseline, not against {@code putOverwrite}.
+	@Benchmark
+	public boolean deleteHolderBound() {
+		Key k = presentKey();
+		boolean removed = holderBound.remove( k );
+		holderBound.put( k, 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean deleteHolderBare() {
+		Key k = presentKey();
+		boolean removed = holderBare.remove( k );
+		holderBare.put( k, 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean deleteHm() {
+		Key k = presentKey();
+		boolean removed = hm.remove( k ) != null;
+		hm.put( k, 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean deleteHmSync() {
+		Key k = presentKey();
+		boolean removed = hmSync.remove( k ) != null;
+		hmSync.put( k, 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean deleteLhm() {
+		Key k = presentKey();
+		boolean removed = lhm.remove( k ) != null;
+		lhm.put( k, 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean deleteLhmSync() {
+		Key k = presentKey();
+		boolean removed = lhmSync.remove( k ) != null;
+		lhmSync.put( k, 1 );
+		return removed;
+	}
+
 	// ---- item 5: identity-first needs a pointer that can actually match ----
 	//
 	// `present` is a distinct instance carrying the same h64, so `k == key` can never hit and the cell prices the
