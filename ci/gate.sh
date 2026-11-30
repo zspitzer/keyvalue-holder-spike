@@ -101,10 +101,14 @@ CAPTURE="$OUT/$TAG.txt"
 # not contend with each other; they do share memory bandwidth, so a sharded capture is only comparable to another
 # sharded capture. Shard for iteration, run unsharded for the decision.
 SHARDS="${SHARDS:-1}"
+# Everything before the first '(' - the class prefix, and for a gate like `shape` the shared method
+# prefix too. A shard rebuilds its pattern from this plus its slice of the alternation.
+PREFIX="${CELLS%%\(*}"
 
 if [ "$SHARDS" -gt 1 ]; then
-	# strip the class prefix and the wrapping group, leaving just the alternation
-	# strip the class prefix and the wrapping group, leaving just the alternation
+	# Slice the alternation, leave the prefix alone - see PREFIX above. Drop `getHit` and every
+	# shard asks JMH for methods that do not exist, which JMH reports into the shard file rather
+	# than on stdout, so a sharded run fails quietly while an unsharded one runs fine.
 	LIST=${CELLS#*\(}
 	LIST=${LIST%\)*}
 	IFS='|' read -r -a CELL_ARR <<< "$LIST"
@@ -117,7 +121,7 @@ if [ "$SHARDS" -gt 1 ]; then
 			done
 		[ -n "$PART" ] || continue
 		# concurrent JMH instances refuse each other's lock file by default
-		java $JVM_FLAGS -Djmh.ignoreLock=true -jar "$JAR" "ShapeBench\.($PART)\$" \
+		java $JVM_FLAGS -Djmh.ignoreLock=true -jar "$JAR" "$PREFIX($PART)\$" \
 			-p "size=$SWEEP" -f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R" \
 			-prof gc -rf json -rff "$OUT/$TAG-shard$i.json" > "$OUT/$TAG-shard$i.txt" 2>&1 &
 		PIDS+=( $! )
@@ -139,6 +143,14 @@ else
 		-prof gc -rf json -rff "$OUT/$TAG.json" >> "$CAPTURE" 2>&1 || RC=$?
 fi
 RC=${RC:-0}
+# A clean exit code is not evidence that anything was measured: a filter matching nothing leaves an
+# empty capture, and JMH's "No matching benchmarks" goes into the shard files, not onto stdout. A
+# gate that measured nothing has to say so, the same way ci/jcstress.sh asserts the arm count.
+if ! grep -q 'bench\.' "$CAPTURE"; then
+	echo "::error::capture $CAPTURE has zero benchmark rows - the filter matched nothing"
+	echo "::error::cells=$CELLS  prefix=$PREFIX  shards=$SHARDS"
+	exit 1
+fi
 echo "done. RC=$RC  $CAPTURE"
 if [ -f "$OUT/$GATE-baseline.txt" ]; then
 	echo "baseline: $OUT/$GATE-baseline.txt  (diff -u against $CAPTURE)"
