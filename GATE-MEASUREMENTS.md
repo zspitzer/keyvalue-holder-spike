@@ -278,6 +278,38 @@ Two things that follow, and one that has to be explained:
 
 `plainHolds` is an ordering claim (only the thread that won `OWNER.compareAndSet` touches those fields; `owner` and `lock` stay volatile), so it is x86-validated only for speed. It ships nothing until jcstress passes on arm64.
 
+## Round 26 — CI gate, `shape`, sharded 4, JDK 27, `arch=both stress=off repeat=1`, 2026-11-30, sha `4e3edf8` — the first shape capture that actually ran
+
+Run `46445105575`, tag `r26-shape`. Both jobs green. This is the first `gate=shape` dispatch on CI to produce any numbers at all: round 25 (`46437950816`) exited 1 on the gate leg and left an empty capture, because the sharding branch rebuilt the pattern as `ShapeBench\.(HolderBound|HolderBare)$` and asked JMH for methods that do not exist — the `shape` cell set carries its shared prefix *outside* the group (`getHit(HolderBound|…)$`), unlike every other gate. `4e3edf8` rebuilds shards from `${CELLS%%\(*}` and fails loudly on a zero-row capture.
+
+`forks=3`, `sweep=5,8,13,30,50`, `shards=4`, JDK 27 Temurin, `knobs=<none>`.
+
+### arm64 (`ubuntu-24.04-arm`, MaxVectorSize=16)
+
+| n | `getHitHolderBare` | `getHitHolderBound` | `getHitHm` | `getHitHmSync` | `getHitLhm` | `getHitLhmSync` |
+| --: | --: | --: | --: | --: | --: | --: |
+| 5 | 5.84 ± 0.02 | 9.77 ± 0.12 | 5.20 ± 0.01 | 16.02 ± 0.12 | 5.35 ± 0.02 | 16.20 ± 0.12 |
+| 8 | 6.12 ± 0.03 | 9.65 ± 0.03 | 4.76 ± 0.02 | 15.96 ± 0.13 | 4.90 ± 0.01 | 15.92 ± 0.11 |
+| 13 | 6.99 ± 0.03 | 12.47 ± 0.04 | 6.10 ± 0.02 | 16.55 ± 0.17 | 6.17 ± 0.01 | 16.95 ± 0.16 |
+| 30 | 9.34 ± 0.05 | 19.02 ± 0.08 | 5.96 ± 0.08 | 16.85 ± 0.11 | 6.08 ± 0.07 | 16.79 ± 0.15 |
+| 50 | 12.28 ± 0.05 | 23.03 ± 0.05 | 5.60 ± 0.05 | 16.53 ± 0.13 | 5.76 ± 0.06 | 16.53 ± 0.26 |
+
+Bars ±0.02–0.26 ns. Allocation `≈ 10⁻⁴ B/op` throughout, so none of this is GC.
+
+### x86 (`ubuntu-24.04`, shared runner)
+
+Same cells, same shape: bare 7.65 → 11.77, bound 11.84 → 22.20, Hm/Lhm 5.9–8.7, Sync variants 18.9–20.7 ns. Bars ±0.5–5.8 ns — wide enough that only the *ratio* is usable here, and the arm leg carries the absolute numbers.
+
+### What it establishes
+
+- **Unbound beats the synchronised maps across the whole sweep.** arm64 n=5: 5.84 vs 16.20 (`LhmSync`) — 2.8×. n=13: 6.99 vs 16.95 — 2.4×. n=50: 12.28 vs 16.53 — still 26% ahead. The gap closes against a *bare* `HashMap` (5.20 at n=5, 6.10 at n=13) but never overtakes it; the holder is not beating a hash map, it is beating the *thread-safe* shape a scope actually has to use.
+- **The bound read crosses `LhmSync` around n≈22.** Bound beats the maps up to n=13 (12.47 vs 16.95), loses at n=30 (19.02 vs 16.79) and n=50 (23.03 vs 16.53). The bound path's shape is the reason: above n=8 it runs `matchMask`, which sweeps all n slots rather than breaking at ~n/2, and pays `ELEMENT.getAcquire` per candidate plus the `acquireFence()` and epoch re-validation on top.
+- **The maps are flat with n** (5–7 ns bare, 16–20 ns synced, all sizes). That is what makes the holder's growth with n a scan-cost statement rather than a generic "bigger array is slower" observation.
+
+### Caveats
+
+`shards=4` is iteration evidence, not a decision capture — the tight arm bars come from three concurrent single-threaded forks, not from a quieter host. The x86 absolute numbers stay unusable on a shared runner; quote the arm leg.
+
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:

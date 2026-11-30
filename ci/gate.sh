@@ -56,7 +56,9 @@ case "$GATE" in
 	mask)    CELLS='ShapeBench\.(getHitHolderBare)$'; SWEEP=5,8,13,30,50 ;;
 	overwrite) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare)$'; SWEEP=5,8,13,30,50 ;;
 	miss)    CELLS='ShapeBench\.(getMissHolderBare|getMissHolderBound|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
-	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
+	# n=100 is the first size past matchMask's 64-slot window, so it is the only sweep point that prices the
+	# mask's tail loop. r26-r28 (5..50) never measured that cost.
+	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50,100 ;;
 	converted) CELLS='ShapeBench\.(getHitHolderConverted|getHitHmSync|getHitLhmSync|getMissHolderConverted|getMissHmSync|getMissLhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	putmask) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare|putOverwriteHmSync|putOverwriteLhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|converted|putmask)" >&2; exit 1 ;;
