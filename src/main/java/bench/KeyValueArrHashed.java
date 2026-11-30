@@ -47,16 +47,6 @@ public final class KeyValueArrHashed {
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
 
-	/** Item 2 A/B: `-Dkv.noTier=true` reads the mask loop at every size, with the tier-1 scan disabled. */
-	static final boolean NO_TIER = Boolean.getBoolean( "kv.noTier" );
-
-	/**
-	 * Item 1's A/B on the published path: `-Dkv.boundScan=true` replaces {@code matchMask} above n=8 in
-	 * {@link #getBound} with the early-exit scalar scan. Ordering is unchanged - the scan keeps
-	 * {@code ELEMENT.getAcquire} on both slot loads and keeps the trailing {@code acquireFence()} and
-	 * epoch revalidation, so only the scan strategy moves.
-	 */
-	static final boolean BOUND_SCAN = Boolean.getBoolean( "kv.boundScan" );
 
 	/** Lazy growth floor, matching {@code KeyValueHolder.floor}: 8 slots on the first put of an empty holder. */
 	static final int LAZY_FLOOR = Integer.getInteger( "kv.growfloor", 8 );
@@ -255,42 +245,12 @@ public final class KeyValueArrHashed {
 			long[] hs = x.hashes;
 			Object[] d = x.data;
 			Object found = NOT_FOUND;
-			if ( !NO_TIER && n <= 8 ) {
-				for ( int i = 0; i < n; i++ ) {
-					if ( hs[i] == targetHash && key.equals( ELEMENT.getAcquire( d, i * 2 ) ) ) {
-						found = ELEMENT.getAcquire( d, i * 2 + 1 );
-						break;
-					}
-				}
-			} else if ( BOUND_SCAN ) {
-				// same scan the unbound read shipped in round 25, with the acquires kept: a hit breaks near
-				// slot n/2 instead of sweeping all n, which is the whole question this knob exists to ask
-				for ( int i = 0; i < n; i++ ) {
-					if ( hs[i] == targetHash && key.equals( ELEMENT.getAcquire( d, i * 2 ) ) ) {
-						found = ELEMENT.getAcquire( d, i * 2 + 1 );
-						break;
-					}
-				}
-			} else {
-				long mask = matchMask( hs, n, targetHash );
-				while ( mask != 0L ) {
-					int idx = Long.numberOfTrailingZeros( mask );
-					Object k = ELEMENT.getAcquire( d, idx * 2 );
-					if ( key.equals( k ) ) {
-						found = ELEMENT.getAcquire( d, idx * 2 + 1 );
-						break;
-					}
-					mask &= mask - 1L;
-				}
-			}
-			// the mask only covers the first 64 hash slots, so a miss above that needs the tail; the scan path
-			// already walked every slot and must not re-scan 64..n on a miss
-			if ( found == NOT_FOUND && !BOUND_SCAN && n > 64 ) {
-				for ( int i = 64; i < n; i++ ) {
-					if ( hs[i] == targetHash && key.equals( ELEMENT.getAcquire( d, i * 2 ) ) ) {
-						found = ELEMENT.getAcquire( d, i * 2 + 1 );
-						break;
-					}
+			// one early-exit scan at every size. A hit stops near slot n/2, where the mask always swept all
+			// n; past 64 slots a miss paid for the mask and the tail walk, so the mask never beat the scan.
+			for ( int i = 0; i < n; i++ ) {
+				if ( hs[i] == targetHash && key.equals( ELEMENT.getAcquire( d, i * 2 ) ) ) {
+					found = ELEMENT.getAcquire( d, i * 2 + 1 );
+					break;
 				}
 			}
 			VarHandle.acquireFence();
