@@ -51,6 +51,7 @@ esac
 case "$GATE" in
 	stride2) CELLS='ShapeBench\.(getHitHolderBare|getHitHolderSameInstance|getHitStride2Distinct|getHitStride2Same|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
 	mask)    CELLS='ShapeBench\.(getHitHolderBare)$'; SWEEP=5,8,13,30,50 ;;
+	overwrite) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare)$'; SWEEP=5,8,13,30,50 ;;
 	miss)    CELLS='ShapeBench\.(getMissHolderBare|getMissHolderBound|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
 	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape)" >&2; exit 1 ;;
@@ -125,7 +126,8 @@ if [ "$SHARDS" -gt 1 ]; then
 		grep -v '^# ' "$OUT/$TAG-shard$i.txt" >> "$CAPTURE"
 	done
 else
-	java $JVM_FLAGS -jar "$JAR" "$CELLS" \
+	# verify.bat runs JMH too and leaves jmh.lock behind, which the unsharded branch refused
+	java $JVM_FLAGS -Djmh.ignoreLock=true -jar "$JAR" "$CELLS" \
 		-p "size=$SWEEP" \
 		-f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R" \
 		-prof gc -rf json -rff "$OUT/$TAG.json" >> "$CAPTURE" 2>&1 || RC=$?

@@ -64,8 +64,7 @@ public final class KeyValueArrHashed {
 	}
 
 	private static final VarHandle COUNT, EPOCH, ELEMENT;
-	private static final VarHandle OWNER, LOCK;
-
+	private static final VarHandle OWNER, LOCK, HOLDS, VIA_LOCK;
 	static {
 		try {
 			MethodHandles.Lookup l = MethodHandles.lookup();
@@ -74,6 +73,8 @@ public final class KeyValueArrHashed {
 			ELEMENT = MethodHandles.arrayElementVarHandle( Object[].class );
 			OWNER = l.findVarHandle( KeyValueArrHashed.class, "owner", Thread.class );
 			LOCK = l.findVarHandle( KeyValueArrHashed.class, "lock", ReentrantLock.class );
+			HOLDS = l.findVarHandle( KeyValueArrHashed.class, "holds", int.class );
+			VIA_LOCK = l.findVarHandle( KeyValueArrHashed.class, "viaLock", boolean.class );
 		}
 		catch ( Exception e ) {
 			throw new ExceptionInInitializerError( e );
@@ -85,9 +86,14 @@ public final class KeyValueArrHashed {
 	// lazy writer lock, lifted from ArrayImpl.java:120-124. The thin CAS claims owner before the lock is
 	// touched, viaLock records the inflation, and OWNER.setRelease runs before lock.unlock() so the
 	// handoff to the next writer is visible.
+	// Item 4 A/B knobs. `-Dkv.noCas=true` restores the opaque-store + fence overwrite; `-Dkv.plainHolds=true` drops the
+	// StoreLoad barrier on holds and viaLock, which only the thread that won OWNER.compareAndSet ever touches.
+	static final boolean NO_CAS = Boolean.getBoolean( "kv.noCas" );
+	static final boolean PLAIN_HOLDS = Boolean.getBoolean( "kv.plainHolds" );
+
 	private volatile Thread owner;
-	private volatile int holds;
-	private volatile boolean viaLock;
+	private int holds;
+	private boolean viaLock;
 	private volatile ReentrantLock lock;
 	// Growth floor: a presized holder doubles from its own capacity, a lazy one gets 8 slots on its first put.
 	private final int floor;
@@ -671,10 +677,20 @@ public final class KeyValueArrHashed {
 		for ( int i = 0; i < n; i++ ) {
 			if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
 				int e = x.epoch;
-				// the odd epoch must be visible before any slot store, as StampedLock.tryAcquireWrite (ArrayImpl.java:586)
-				EPOCH.setOpaque( x, e + 1 );
-				VarHandle.storeStoreFence();
-				ELEMENT.setRelease( d, i * 2 + 1, value );
+				if ( NO_CAS ) {
+					// the shipped shape: an odd epoch visible before any slot store, as StampedLock.tryAcquireWrite
+					EPOCH.setOpaque( x, e + 1 );
+					VarHandle.storeStoreFence();
+					ELEMENT.setRelease( d, i * 2 + 1, value );
+					EPOCH.setRelease( x, e + 2 );
+					return false;
+				}
+				// Every writer path goes through lock(), so the owner thin-CAS excludes anyone who could move the epoch;
+				// a failure means that contract broke, which is an assertion, not a retry that would mask it.
+				if ( !EPOCH.compareAndSet( x, e, e + 1 ) ) {
+					throw new AssertionError( "epoch moved from " + e + " under the writer lock" );
+				}
+				ELEMENT.setOpaque( d, i * 2 + 1, value );
 				EPOCH.setRelease( x, e + 2 );
 				return false;
 			}
@@ -876,8 +892,8 @@ public final class KeyValueArrHashed {
 		x.epoch = 0;
 		published = false;
 		owner = null;
-		holds = 0;
-		viaLock = false;
+		setHolds( 0 );
+		setViaLock( false );
 		lock = null;
 	}
 
@@ -915,6 +931,27 @@ public final class KeyValueArrHashed {
 		x.hashes = nh;
 		x.count = count;
 	}
+	/**
+	 * {@code holds} and {@code viaLock} are only ever read or written by the thread that won {@code OWNER.compareAndSet},
+	 * so {@code -Dkv.plainHolds=true} reads and writes them without the StoreLoad barrier.
+	 */
+	private int getHolds() {
+		return PLAIN_HOLDS ? (int) HOLDS.get( this ) : (int) HOLDS.getVolatile( this );
+	}
+
+	private void setHolds( int v ) {
+		if ( PLAIN_HOLDS ) HOLDS.set( this, v );
+		else HOLDS.setVolatile( this, v );
+	}
+
+	private boolean getViaLock() {
+		return PLAIN_HOLDS ? (boolean) VIA_LOCK.get( this ) : (boolean) VIA_LOCK.getVolatile( this );
+	}
+
+	private void setViaLock( boolean v ) {
+		if ( PLAIN_HOLDS ) VIA_LOCK.set( this, v );
+		else VIA_LOCK.setVolatile( this, v );
+	}
 
 	// ---- lazy writer lock, lifted from ArrayImpl.java:120-124 / :550-605 ----
 
@@ -922,11 +959,11 @@ public final class KeyValueArrHashed {
 		if ( !published ) return;
 		Thread t = Thread.currentThread();
 		if ( owner == t ) {
-			holds++;
+			setHolds( getHolds() + 1 );
 			return;
 		}
 		if ( lock == null && OWNER.compareAndSet( this, null, t ) ) {
-			holds = 1;
+			setHolds( 1 );
 			return;
 		}
 		slowLock( t );
@@ -938,7 +975,7 @@ public final class KeyValueArrHashed {
 			for ( int i = 0; i < 64; i++ ) {
 				Thread.onSpinWait();
 				if ( owner == null && OWNER.compareAndSet( this, null, t ) ) {
-					holds = 1;
+					setHolds( 1 );
 					return;
 				}
 			}
@@ -951,15 +988,18 @@ public final class KeyValueArrHashed {
 			if ( ++spins < 1024 ) Thread.onSpinWait();
 			else Thread.yield();
 		}
-		holds = 1;
-		viaLock = true;
+		setHolds( 1 );
+		setViaLock( true );
 	}
 
 	void unlock() {
 		if ( !published ) return;
-		if ( --holds > 0 ) return;
-		boolean rl = viaLock;
-		viaLock = false;
+		if ( getHolds() != 1 ) {
+			setHolds( getHolds() - 1 );
+			return;
+		}
+		boolean rl = getViaLock();
+		setViaLock( false );
 		OWNER.setRelease( this, null );
 		if ( rl ) lock.unlock();
 	}
