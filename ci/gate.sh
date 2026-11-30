@@ -50,7 +50,7 @@ esac
 # bash directly.
 case "$GATE" in
 	stride2) CELLS='ShapeBench\.(getHitHolderBare|getHitHolderSameInstance|getHitStride2Distinct|getHitStride2Same|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
-	mask)    CELLS='ShapeBench\.getHitHolderBare$'; SWEEP=5,8,13,30,50 ;;
+	mask)    CELLS='ShapeBench\.(getHitHolderBare)$'; SWEEP=5,8,13,30,50 ;;
 	miss)    CELLS='ShapeBench\.(getMissHolderBare|getMissHolderBound|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
 	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape)" >&2; exit 1 ;;
