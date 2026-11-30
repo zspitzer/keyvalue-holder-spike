@@ -56,7 +56,7 @@ esac
 # A short banner so the capture is self-describing when it turns up in an artifact months later
 # and the workflow file has moved on.
 echo "# ci/jmh-grid.sh mode=$MODE"
-echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || echo '?')"
+echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo '?')"
 echo "# java=$(java -version 2>&1 | head -1)"
 # The vector width and SuperWord state are what the scan actually compiled to. Without this line a
 # capture cannot be checked against another host later, and the n=50 arch difference is exactly the
