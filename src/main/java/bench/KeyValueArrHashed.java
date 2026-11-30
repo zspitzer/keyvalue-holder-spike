@@ -97,6 +97,8 @@ public final class KeyValueArrHashed {
 	// StoreLoad barrier on holds and viaLock, which only the thread that won OWNER.compareAndSet ever touches.
 	static final boolean NO_CAS = Boolean.getBoolean( "kv.noCas" );
 	static final boolean PLAIN_HOLDS = Boolean.getBoolean( "kv.plainHolds" );
+	/** Item 2 A/B on the write path: `-Dkv.putMask=true` gives `putLocked` the vectorised mask `get` already uses, above `n > 8`. */
+	static final boolean PUT_MASK = Boolean.getBoolean( "kv.putMask" );
 
 	private volatile Thread owner;
 	private int holds;
@@ -584,11 +586,34 @@ public final class KeyValueArrHashed {
 			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
-			for ( int i = 0; i < n; i++ ) {
-				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					d[i * 2 + 1] = value;
-					return false;
+			int hit = -1;
+			if ( PUT_MASK && n > 8 ) {
+				long mask = matchMask( hs, n, targetHash );
+				while ( mask != 0L ) {
+					int idx = Long.numberOfTrailingZeros( mask );
+					if ( key.equals( d[idx * 2] ) ) {
+						hit = idx;
+						break;
+					}
+					mask &= mask - 1L;
 				}
+				for ( int i = 64; hit < 0 && i < n; i++ ) {
+					if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+						hit = i;
+						break;
+					}
+				}
+			} else {
+				for ( int i = 0; i < n; i++ ) {
+					if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+						hit = i;
+						break;
+					}
+				}
+			}
+			if ( hit >= 0 ) {
+				d[hit * 2 + 1] = value;
+				return false;
 			}
 			if ( n >= hs.length ) {
 				grow( n );
@@ -688,26 +713,49 @@ public final class KeyValueArrHashed {
 		int n = x.count;
 		long[] hs = x.hashes;
 		Object[] d = x.data;
-		for ( int i = 0; i < n; i++ ) {
-			if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-				int e = x.epoch;
-				if ( NO_CAS ) {
-					// the shipped shape: an odd epoch visible before any slot store, as StampedLock.tryAcquireWrite
-					EPOCH.setOpaque( x, e + 1 );
-					VarHandle.storeStoreFence();
-					ELEMENT.setRelease( d, i * 2 + 1, value );
-					EPOCH.setRelease( x, e + 2 );
-					return false;
+		int hit = -1;
+		if ( PUT_MASK && n > 8 ) {
+			long mask = matchMask( hs, n, targetHash );
+			while ( mask != 0L ) {
+				int idx = Long.numberOfTrailingZeros( mask );
+				if ( key.equals( d[idx * 2] ) ) {
+					hit = idx;
+					break;
 				}
-				// Every writer path goes through lock(), so the owner thin-CAS excludes anyone who could move the epoch;
-				// a failure means that contract broke, which is an assertion, not a retry that would mask it.
-				if ( !EPOCH.compareAndSet( x, e, e + 1 ) ) {
-					throw new AssertionError( "epoch moved from " + e + " under the writer lock" );
+				mask &= mask - 1L;
+			}
+			for ( int i = 64; hit < 0 && i < n; i++ ) {
+				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+					hit = i;
+					break;
 				}
-				ELEMENT.setOpaque( d, i * 2 + 1, value );
+			}
+		} else {
+			for ( int i = 0; i < n; i++ ) {
+				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+					hit = i;
+					break;
+				}
+			}
+		}
+		if ( hit >= 0 ) {
+			int e = x.epoch;
+			if ( NO_CAS ) {
+				// the shipped shape: an odd epoch visible before any slot store, as StampedLock.tryAcquireWrite
+				EPOCH.setOpaque( x, e + 1 );
+				VarHandle.storeStoreFence();
+				ELEMENT.setRelease( d, hit * 2 + 1, value );
 				EPOCH.setRelease( x, e + 2 );
 				return false;
 			}
+			// Every writer path goes through lock(), so the owner thin-CAS excludes anyone who could move the epoch;
+			// a failure means that contract broke, which is an assertion, not a retry that would mask it.
+			if ( !EPOCH.compareAndSet( x, e, e + 1 ) ) {
+				throw new AssertionError( "epoch moved from " + e + " under the writer lock" );
+			}
+			ELEMENT.setOpaque( d, hit * 2 + 1, value );
+			EPOCH.setRelease( x, e + 2 );
+			return false;
 		}
 		// an append needs no odd epoch: the hash and both slots are released before count, so a reader
 		// that sees count advance also sees the pair, and the epoch never changes

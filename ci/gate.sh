@@ -58,7 +58,8 @@ case "$GATE" in
 	miss)    CELLS='ShapeBench\.(getMissHolderBare|getMissHolderBound|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
 	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	converted) CELLS='ShapeBench\.(getHitHolderConverted|getHitHmSync|getHitLhmSync|getMissHolderConverted|getMissHmSync|getMissLhmSync)$'; SWEEP=5,8,13,30,50 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|converted)" >&2; exit 1 ;;
+	putmask) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare|putOverwriteHmSync|putOverwriteLhmSync)$'; SWEEP=5,8,13,30,50 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|converted|putmask)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
