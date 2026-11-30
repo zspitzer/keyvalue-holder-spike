@@ -15,6 +15,26 @@ name: kv-spike
 # jcstress leg and its assertions in ci/jcstress.sh. Those are shared by both jobs on purpose:
 # the arm and x86 copies used to be hand-maintained duplicates, and the one real bug in the
 # grep survived in both copies as a result.
+# WALL AND CORE BUDGET - measured 2026-11-30 from these runs, so a dispatch is not a guess.
+#
+# jcstress is fork-bound, and fork startup is host-bound: the arm runner pays ~30 s per fork, the
+# 9950X3D desktop pays ~3.5 s. The same leg is ~8x cheaper locally, which is why a stress round is
+# viable at home and impossible here. Iteration time only dominates once the preset is stress.
+#
+#   preset   per-arm cost                      arm leg, whole suite
+#   quick    1 fork x 5 iters x 200ms          173 s (run 46335612755); 811 s at repeat 2
+#   stress   100 stress forks x 50 x 1000ms    ~50 s/fork => ~83 min PER ARM
+#
+# stress x 15 arms x repeat 2 is ~42 h of wall against timeout-minutes: 180 below, and it does not
+# fail early - it gets cut off mid-suite. Runs 46333811650 and 46332434147 each burned 3 h and
+# completed only BlindAppendVsPublish (first alphabetically), so the negative control never ran and
+# the summary reported zero arms. Never dispatch `mode: stress` against the whole suite: it needs a
+# -t filter and a capped -fsm/-iters/-time budget, which ci/jcstress.sh does not currently take.
+#
+# CORE BUDGET is a separate constraint from wall. 14 arms take 2 @Actor threads, BlindAppendVsPublish
+# takes 3: 31 hard-spinning threads for the whole suite. jcstress pins actors to CPUs on Linux (this
+# runner); on Windows affinity is N/A, so allocation is "unspecified" and nothing is reserved - on a
+# laptop, sharding does not create headroom, it just spreads the same 31 threads over the same cores.
 
 on:
   workflow_dispatch:
@@ -25,6 +45,11 @@ on:
         options: [ '25', '27' ]
         default: '27'
       mode:
+        # The preset multiplies forks, and forks are the cost. stress = 100 stress forks/arm, so
+        # the whole suite is ~21 h of wall here - see the budget block above. quick is the only
+        # preset that fits in a dispatch; -fsm is a MULTIPLIER on stress forks (-fsm 1 = 10, not 1),
+        # so it cannot rescue a stress dispatch on this runner either.
+
         description: 'jcstress mode preset'
         type: choice
         options: [ 'quick', 'default', 'tough', 'stress' ]
@@ -35,6 +60,10 @@ on:
         options: [ 'arm', 'x86', 'both' ]
         default: 'arm'
       repeat:
+        # Multiplies the whole leg, not just the chance of catching a reordering: quick repeat 2 is
+        # 811 s on the x86 leg against 450 s at repeat 1. Repeats should be separate jobs, not a
+        # loop in one step.
+
         description: 'How many times to repeat the jcstress run (more chances to catch a rare reordering)'
         default: '2'
       stress:
@@ -102,6 +131,8 @@ jobs:
   arm:
     if: ${{ inputs.arch == 'arm' || inputs.arch == 'both' }}
     runs-on: ubuntu-24.04-arm
+    # 180 is not a budget, it is where a runaway dispatch gets cut off with no evidence. A stress
+    # round needs ~21 h here; two of them died at exactly this limit (46333811650, 46332434147).
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
@@ -124,6 +155,10 @@ jobs:
         run: |
           mvn -B -q -f jcstress/pom.xml -DskipTests package
           mvn -B -q -DskipTests package
+
+      # Runs the FULL suite - ci/jcstress.sh takes no -t filter, so every arm in the jar runs. That
+      # is what makes the arm-count assertion meaningful, and it is also what makes a `stress`
+      # dispatch unable to finish. Leg wall on this runner: quick ~173 s, stress ~21 h.
 
       - name: jcstress
         if: ${{ inputs.stress != 'off' }}
@@ -378,6 +413,9 @@ jobs:
     # cache, or shared-host noise? A difference between these two runners on the same fleet, same
     # JDK, same workflow is architecture. Without it the arm delta is just another host.
     runs-on: ubuntu-24.04
+    # Same limit as arm. The x86 leg is the architecture control, not a second correctness run -
+    # the publication arms cannot fail here, and the negative control deliberately does not run.
+    # It is paying ~450-810 s per dispatch to confirm what the arm job already showed.
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
