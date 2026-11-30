@@ -115,7 +115,9 @@ CAPTURE="$OUT/$TAG.txt"
 # another, single-threaded. `SHARDS=N` splits the alternation into N concurrent java invocations, which cuts wall
 # time roughly N-fold on a box with cores to spare. These cells are Scope.Thread and single-threaded, so shards do
 # not contend with each other; they do share memory bandwidth, so a sharded capture is only comparable to another
-# sharded capture. Shard for iteration, run unsharded for the decision.
+# sharded capture. The invariant is matched conditions, not a quiet box: a Lucee server is never quiet, and two
+# competing measurement JVMs inflate both arms and can invert a small delta. Shard both arms the same way, or
+# neither, and read the delta rather than the absolute.
 SHARDS="${SHARDS:-1}"
 # Everything before the first '(' - the class prefix, and for a gate like `shape` the shared method
 # prefix too. A shard rebuilds its pattern from this plus its slice of the alternation.
