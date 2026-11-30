@@ -24,6 +24,7 @@ public final class Verify {
 		check( "positional pair reads match a delete", Verify::pairReads );
 		check( "iterator walk keeps order and reuses one Entry", Verify::iteratorWalk );
 		check( "conversion keeps order and the map view", Verify::conversion );
+		check( "a converted holder reads a present null without probing twice", Verify::convertedNullReads );
 		check( "reset clears bound state and keeps the arrays", Verify::resetClearsPublished );
 		check( "an unpublished resize swaps in place", Verify::resizeInPlaceWhenUnpublished );
 		check( "a published resize publishes a new holder", Verify::resizePublishesWhenBound );
@@ -247,6 +248,34 @@ public final class Verify {
 			eq( out[ 0 ], new Key( "k3" ), "pair key at position 1" );
 			eq( out[ 1 ], 3, "pair value at position 1" );
 			if ( a.getAtPair( 12, out ) ) throw new AssertionError( "pair read past the end returned a pair" );
+		}
+	}
+
+	/**
+	 * Item 3: a converted holder answers absent-vs-present with ONE map probe. A present null must read back as
+	 * null, {@code NOT_FOUND} must stay private, and the null marker must never reach a positional or pair read.
+	 */
+	private static void convertedNullReads() {
+		for ( boolean published: new boolean[] { false, true } ) {
+			for ( boolean ordered: new boolean[] { false, true } ) {
+				KeyValueArrHashed a = build( published, 3 );
+				a.put( new Key( "k2" ), null );
+				a.convert( ordered );
+				String shape = "ordered=" + ordered + " published=" + published;
+				if ( a.get( new Key( "k2" ) ) != null ) throw new AssertionError( "present null read back as " + a.get( new Key( "k2" ) ) + " " + shape );
+				if ( a.get( new Key( "k99" ) ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "absent key did not return NOT_FOUND " + shape );
+				if ( a.getAt( 1 ) != null ) throw new AssertionError( "positional read leaked the null marker " + shape );
+				Object[] out = new Object[ 2 ];
+				if ( !a.getAtPair( 1, out ) || out[ 1 ] != null ) throw new AssertionError( "pair read leaked the null marker " + shape );
+				// A null written AFTER conversion takes the same path as one copied in by convert()
+				a.put( new Key( "k4" ), null );
+				if ( a.get( new Key( "k4" ) ) != null ) throw new AssertionError( "null written after conversion read back as " + a.get( new Key( "k4" ) ) + " " + shape );
+				if ( a.getAt( 3 ) != null ) throw new AssertionError( "positional read of a post-conversion null leaked the marker " + shape );
+				// A real value still resolves, and delete of a present-null reports a removal
+				eq( a.get( new Key( "k1" ) ), 1, "k1 after conversion " + shape );
+				if ( !a.remove( new Key( "k2" ) ) ) throw new AssertionError( "deleting a present-null reported nothing " + shape );
+				if ( a.get( new Key( "k2" ) ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "deleted present-null still resolves " + shape );
+			}
 		}
 	}
 

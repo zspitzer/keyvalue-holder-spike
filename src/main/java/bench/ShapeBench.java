@@ -65,6 +65,9 @@ public class ShapeBench {
 	// ---- the holder, bound and unbound ----
 	KeyValueArrHashed holderBound;
 	KeyValueArrHashed holderBare;
+	// Item 3: the converted arm. Once a scope converts, reads answer through its map, so this is the shape
+	// `structValues()` / `hashCode()` / `containsValue()` leave a scope in.
+	KeyValueArrHashed holderConverted;
 
 	// ---- map arms: bare and wrapped, single-probe ----
 	Map<Key, Object> hm;
@@ -104,6 +107,11 @@ public class ShapeBench {
 		for ( int i = 0; i < size; i++ ) holderBound.put( new Key( "k" + i ), i );
 		holderBound.bind();
 
+
+		holderConverted = new KeyValueArrHashed( headroom );
+		for ( int i = 0; i < size; i++ ) holderConverted.put( new Key( "k" + i ), i );
+		holderConverted.bind();
+		holderConverted.convert( true );
 		hm = new HashMap<Key, Object>( cap );
 		lhm = new LinkedHashMap<Key, Object>( cap );
 		for ( int i = 0; i < size; i++ ) {
@@ -160,6 +168,12 @@ public class ShapeBench {
 	}
 
 	@Benchmark
+	public Object getHitHolderConverted() {
+		Object v = holderConverted.get( presentKey() );
+		return v == null ? SHARED_NULL : v;
+	}
+
+	@Benchmark
 	public Object getHitHm() {
 		Object v = hm.get( presentKey() );
 		return v == null ? SHARED_NULL : v;
@@ -193,6 +207,12 @@ public class ShapeBench {
 	@Benchmark
 	public Object getMissHolderBare() {
 		return holderBare.get( absentKey() );
+	}
+
+	@Benchmark
+	public Object getMissHolderConverted() {
+		Object v = holderConverted.get( absentKey() );
+		return v == null ? SHARED_NULL : v;
 	}
 
 	@Benchmark

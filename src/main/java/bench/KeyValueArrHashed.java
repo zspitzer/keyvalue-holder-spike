@@ -37,6 +37,13 @@ public final class KeyValueArrHashed {
 
 	static final Object NOT_FOUND = new Object();
 
+	/**
+	 * The marker a converted holder stores for a present {@code null}, so one {@code map.get} answers
+	 * absent-vs-present instead of probing twice. Nothing may put this into the pair arrays, and nothing
+	 * may hand it back to a caller: every map read unwraps it.
+	 */
+	static final Object SHARED_NULL = new Object();
+
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
 
@@ -443,13 +450,15 @@ public final class KeyValueArrHashed {
 
 
 	private Object mapRead( Map<Key, Object> map, Key key ) {
-		return map.containsKey( key ) ? map.get( key ) : NOT_FOUND;
+		Object v = map.get( key );
+		if ( v == null ) return NOT_FOUND;
+		return v == SHARED_NULL ? null : v;
 	}
 
 	private Object positionIn( Map<Key, Object> map, int index ) {
 		int i = 0;
 		for ( Key k: map.keySet() ) {
-			if ( i++ == index ) return map.get( k );
+			if ( i++ == index ) return unwrap( map.get( k ) );
 		}
 		return NOT_FOUND;
 	}
@@ -461,13 +470,18 @@ public final class KeyValueArrHashed {
 		}
 		return NOT_FOUND;
 	}
+	/** A map value is either a real value or {@link #SHARED_NULL}; a pair read never sees the marker. */
+	static Object unwrap( Object v ) {
+		return v == SHARED_NULL ? null : v;
+	}
+
 
 	private boolean pairIn( Map<Key, Object> map, int index, Object[] out ) {
 		int i = 0;
 		for ( Key k: map.keySet() ) {
 			if ( i++ == index ) {
 				out[ 0 ] = k;
-				out[ 1 ] = map.get( k );
+				out[ 1 ] = unwrap( map.get( k ) );
 				return true;
 			}
 		}
@@ -561,7 +575,7 @@ public final class KeyValueArrHashed {
 	/** @return true when the caller must delegate to the map instead, false when the holder handled it */
 	boolean put( Key key, Object value ) {
 		if ( h.map != null ) {
-			h.map.put( key, value );
+			h.map.put( key, value == null ? SHARED_NULL : value );
 			return true;
 		}
 		long targetHash = key.h64();
@@ -604,7 +618,7 @@ public final class KeyValueArrHashed {
 	 */
 	boolean putBlind( Key key, Object value ) {
 		if ( h.map != null ) {
-			h.map.put( key, value );
+			h.map.put( key, value == null ? SHARED_NULL : value );
 			return true;
 		}
 		if ( published ) return putBound( key, value, key.h64() );
@@ -668,7 +682,7 @@ public final class KeyValueArrHashed {
 	private boolean putLocked( Key key, Object value, long targetHash ) {
 		Holder x = h;
 		if ( x.map != null ) {
-			x.map.put( key, value );
+			x.map.put( key, value == null ? SHARED_NULL : value );
 			return true;
 		}
 		int n = x.count;
@@ -811,7 +825,7 @@ public final class KeyValueArrHashed {
 			if ( x.map != null ) return x.map;
 			int n = x.count;
 			Object[] d = x.data;
-			for ( int i = 0; i < n; i++ ) map.put( (Key) d[i * 2], d[i * 2 + 1] );
+			for ( int i = 0; i < n; i++ ) map.put( (Key) d[i * 2], d[i * 2 + 1] == null ? SHARED_NULL : d[i * 2 + 1] );
 			// ordered=true keeps declaration order through a synchronized LinkedHashMap; ordered=false is
 			// the unordered shape, which goes to a concurrent map and needs no wrapper
 			h = new Holder( new Object[0], new long[0], 0, ( x.epoch + 2 ) & ~1, ordered ? Collections.synchronizedMap( map ) : map );
