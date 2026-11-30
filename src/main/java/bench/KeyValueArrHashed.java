@@ -65,13 +65,17 @@ public final class KeyValueArrHashed {
 
 	/**
 	 * Shifts of at least this many slots use {@code System.arraycopy}; shorter shifts take the scalar loop.
-	 * The crossover is measured, not guessed: on JDK 25 the copy is 1.4-1.8x slower than the loop below it and
-	 * 1.1-1.6x faster above it, because {@code arraycopy}'s intrinsic setup plus the {@code Object[]} store check
-	 * outweigh a handful of stores once the range is short. Gate on {@code tail}, never on {@code n}: deleting a
-	 * late slot of a large holder is a short shift and must take the loop.
-	 * Set to 1 to force the copy everywhere, or Integer.MAX_VALUE to force the loop everywhere.
+	 * Measured, not guessed, on x86 with the delete cells' average {@code tail} of about {@code n/2}. The copy is
+	 * strictly worse below the crossover and strictly better above it, and the crossover itself moves down with
+	 * the JDK: JDK 25 breaks even at tail 17 (bare 1.01x, bound 1.04x) and JDK 27 at about tail 12 (bare 0.83x,
+	 * bound 0.97x), because the intrinsic is cheaper on 27. 12 takes the whole 27 gain (0.46x-0.83x bare from
+	 * tail 12 up, cutting an n=50 delete by about 45%) and costs JDK 25 only in the narrow 12-17 band, where the
+	 * two arms already meet. Scopes below about 13 entries - the overwhelming majority of real {@code arguments}
+	 * and small structs - have an average tail under 6 and never reach the copy on either JDK. Gate on
+	 * {@code tail}, never on {@code n}: deleting a late slot of a large holder is a short shift and must take
+	 * the loop.
 	 */
-	static final int ARRAYCOPY_TAIL = Integer.getInteger( "kv.copyTail", 12 );
+	static final int ARRAYCOPY_TAIL = 12;
 
 	private static final class Holder {
 		// mutable while unpublished: a request-local holder grows into the same snapshot, a published one is replaced
