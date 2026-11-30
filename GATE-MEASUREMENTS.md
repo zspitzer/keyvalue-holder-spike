@@ -217,6 +217,67 @@ Code measured: the working copy on `eb6ee65`. Tier 2 was never committed — opt
 | 50 | **10.71** | 8.66 | tier 2 fixed-64 |
 
 `ShapeBench` presizes at `size + 16`, so only `n=50` (capacity 66) ever reached tier 2; 13 and 30 stayed on the `n`-bounded loop by construction. Tier 1 is the win — mask-free, no `numberOfTrailingZeros`, −42% at `n=5`. Tier 2 is a loss at +24%: it reads 64 slots where 50 are live, and round 15 had already shown C2 vectorises the `n`-bounded loop without a constant trip count. A `n >= 64` branch was rejected on population as well as measurement — a lazily grown scope reaches capacity 64 only past `n=32`, and real scopes cluster at 13–15.
+### Round 19 — desktop gate, `mask`, option 2 (tier 1 + `n`-bounded loop only), sha `9c119bd`
+
+First mask round measured against a committed sha, so it can be re-run.
+
+| n | `r19-mask-tier1` | `r19b-mask-notier` (`-Dkv.noTier=true`) | shape |
+| --: | --: | --: | --- |
+| 5 | **2.77** | 5.12 | tier 1 `scanSmall` |
+| 8 | **3.14** | 4.41 | tier 1 `scanSmall` |
+| 13 | 4.57 | 5.01 | `n`-bounded loop |
+| 30 | 7.20 | 6.55 | `n`-bounded loop |
+| 50 | 9.56 | 9.38 | `n`-bounded loop |
+
+Tier 1 holds: −46% at `n=5` and −29% at `n=8` against the mask loop, with bars at ±0.121 and ±0.011 — the tightest this cell has ever produced on this host, and `n=8` at 3.14 ns beats both round 13's peel (3.78) and round 18's tier-1 pass (4.26). Above 8 the two shapes agree within their bars; `n=30` is the only row where they disagree, and its bar (±0.539) is wide enough to cover the gap.
+
+### Round 20 — CI `gate=mask`, run `46329036608` (sha `9c119bd`), `arch=both stress=off grid=off` — tier 1 corroborated on both runners
+
+| n | arm | x86 | round 17 arm | round 17 x86 |
+| --: | --: | --: | --: | --: |
+| 5 | **5.90** | **4.48** | 8.93 | 7.93 |
+| 8 | **6.14** | **4.98** | 6.36 | 5.23 |
+| 13 | 9.37 | 7.65 | 9.37 | 7.66 |
+| 30 | 15.42 | 10.81 | 15.43 | 10.81 |
+| 50 | 19.36 | 15.38 | 19.39 | 15.37 |
+
+Same runner, same `SHARDS=4`, only the holder code changed. Tier 1 moves `n=5` by −34% on arm and −43% on x86, and everything above 8 is unchanged to within ±0.05 ns — which is the confirmation the desktop round could not give on its own. `grid=off` again, so these stay absolute ns on shared runners: the arm-vs-x86 ordering is usable, the absolutes are not.
+## Round 21 — desktop gate, `overwrite`, unsharded, 2026-11-30 — the epoch CAS on the overwrite path, and it moved nothing
+
+Working copy on `9c119bd`. `putLocked`'s overwrite branch swapped `storeStoreFence()` + `ELEMENT.setRelease` for `EPOCH.compareAndSet( x, e, e + 1 )` → `ELEMENT.setOpaque` → `EPOCH.setRelease( x, e + 2 )`, `AssertionError` on a CAS failure. Against the pre-CAS band of 22–25 ns it did not move:
+
+| n | with CAS |
+| --: | --: |
+| 5 | 21.06 |
+| 8 | 22.40 |
+| 13 | 21.23 |
+| 30 | 21.75 |
+| 50 | 23.99 |
+
+On x86 the swap trades one lock-prefixed instruction for another (`lock cmpxchg` for `lock addl $0, (%rsp)`), so the cost never leaves the write. Round 22 is what shows where the cost actually sits.
+
+## Round 22 — desktop gate, `overwrite`, unsharded, 2026-11-30, sha `4f42c86` — the write cliff is fences, not the CAS
+
+Four combinations in one build, run sequentially in one background task: `verify.bat` passed (23 assertions) before the first cell. `forks=3`, `sweep=5,8,13,30,50`, `shards=1`, `MaxVectorSize=64 UseAVX=3 UseSuperWord=true`. `putOverwriteHolderBound` ns/op, with the bare-map column from the default run:
+
+| n | default (CAS + volatile holds) | `-Dkv.noCas=true` | `-Dkv.plainHolds=true` | both | bare map |
+| --: | --: | --: | --: | --: | --: |
+| 5 | 17.34 | 13.75 | 10.34 | **7.07** | 3.37 |
+| 8 | 17.49 | 13.38 | 10.17 | **7.43** | 3.52 |
+| 13 | 17.44 | 13.46 | 10.25 | **7.83** | 3.84 |
+| 30 | 18.32 | 13.89 | 10.76 | **8.48** | 4.77 |
+| 50 | 18.77 | 15.18 | 11.48 | **9.69** | 6.34 |
+
+Bars are ±0.04 to ±0.82, allocation `≈ 10⁻⁴ B/op` and `gc.count ≈ 0` in every cell, so nothing here is GC noise. Against the default column: `noCas` −21%, `plainHolds` −40%, both −59%. `putOverwriteHolderBare` is flat across all four (3.20–6.34 ns), which is the control — the knobs only touch the published path.
+
+Two things that follow, and one that has to be explained:
+
+- **The CAS is a cost, not a wash.** Round 21 read it as flat against a band, but inside one build it is 21% *worse* than the shipped `setOpaque` + `storeStoreFence` shape. Item 4's option (1) loses on this host.
+- **The fence, not the CAS, is the cliff.** `holds`/`viaLock` are written on every published write and every delete; making them plain takes 40% off, and with `noCas` the published overwrite lands at 7.07–9.69 ns against a bare map at 3.37–6.34 ns — the gap that made item 4 worth attacking shrinks from ~13 ns to ~3 ns.
+- **Default at 17.3–18.8 ns is below round 21's 21.06–23.99 ns on the same shape.** Same host, same flags, same barrier semantics. The likely cause is that `holds`/`viaLock` stopped being `volatile` *fields* in `4f42c86` and became plain fields reached through `HOLDS`/`VIA_LOCK`, so the default path still emits a full barrier but C2 can now keep the field in a register across the call. Not proven — it is a compile-level claim, and it means the −40% is fence removal plus a layout change, not fence removal alone.
+
+`plainHolds` is an ordering claim (only the thread that won `OWNER.compareAndSet` touches those fields; `owner` and `lock` stay volatile), so it is x86-validated only for speed. It ships nothing until jcstress passes on arm64.
+
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
