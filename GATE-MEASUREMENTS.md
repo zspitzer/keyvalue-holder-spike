@@ -156,6 +156,8 @@ Arm repeats round 7 exactly. x86 now reads **n=30 as a win** (0.92×) where arm 
 One cosmetic gap in `summary.md`: the `grid fork flags` row prints the literal `$([ "on" = "off" ] && ...)` instead of the resolved flags, because the quotes around the substitution stop bash expanding it.
 ## Rounds 10–13 — desktop gate, `mask`, 2026-11-29 — item 2's peel, and it is a tier
 
+Code measured: the peel shape, committed as `f0313a9`.
+
 `r10-mask-peel.txt` (peel everywhere), `r11-mask-nopeel.txt` (the existing variable-trip `matchMask`), `r12-mask-tiered.txt` and `r13-mask-tiered.txt` (peel only when `n <= 8`). Cell: `getHitHolderBare`, `-f 3 -wi 3 -i 8`, unsharded, `ArrayOperationPartialInlineSize=0 MaxVectorSize=64 UseAVX=3`.
 
 | n | no peel | peel everywhere | tiered (r13) |
@@ -171,6 +173,8 @@ The constant-8 block pays exactly at `n == 8` (−29% against the variable trip 
 `r12-mask-tiered` came back with bars ±0.54 at n=13 and ±2.33 at n=50 against ±0.015 and ±0.223 in `r13` — same code, same flags, so that round is machine noise and is not used. Repeat-before-believing applies on the desktop too, not just on the shared runners.
 
 ### Rounds 14–16 — the same cell with the vector flags changed
+
+Code measured: `f0313a9`, unchanged — only the JVM flags differ.
 
 | n | r13 tiered | r14 `-XX:ArrayOperationPartialInlineSize=64` | r15 `-XX:-UseSuperWord` |
 | --: | --: | --: | --: |
@@ -200,6 +204,19 @@ The first CI mask round that produced benchmarks. The earlier dispatch (`4632702
 
 Arm is slower than x86 at every size on this cell, which matches arm's `MaxVectorSize=16` against x86's 64 — the mask loop has nothing wide to do on arm. Both bars are tight (±0.02–0.11), so the ordering is sound even though the absolutes are not quotable.
 
+### Round 18 — desktop gate, `mask`, tier 2 (fixed-64) against the `n`-bounded loop
+
+Code measured: the working copy on `eb6ee65`. Tier 2 was never committed — option 2 deleted it, so this shape exists in no sha and cannot be re-run. The numbers stand as the reason it was dropped.
+
+| n | `r18-mask-fixed64` tiered | `r18b-mask-notier` (`-Dkv.noTier=true`) | tier in play |
+| --: | --: | --: | --- |
+| 5 | **2.90** | 5.05 | tier 1 `scanSmall` |
+| 8 | 4.26 | 4.60 | tier 1 `scanSmall` |
+| 13 | 5.03 | 4.72 | `n`-bounded loop |
+| 30 | 6.75 | 6.25 | `n`-bounded loop |
+| 50 | **10.71** | 8.66 | tier 2 fixed-64 |
+
+`ShapeBench` presizes at `size + 16`, so only `n=50` (capacity 66) ever reached tier 2; 13 and 30 stayed on the `n`-bounded loop by construction. Tier 1 is the win — mask-free, no `numberOfTrailingZeros`, −42% at `n=5`. Tier 2 is a loss at +24%: it reads 64 slots where 50 are live, and round 15 had already shown C2 vectorises the `n`-bounded loop without a constant trip count. A `n >= 64` branch was rejected on population as well as measurement — a lazily grown scope reaches capacity 64 only past `n=32`, and real scopes cluster at 13–15.
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
