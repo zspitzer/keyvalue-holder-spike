@@ -42,6 +42,8 @@ public final class Verify {
 		check( "the n-series probe hits at every n it sweeps", Verify::nSeriesProbeHits );
 		check( "a full 64-entry holder hits slot 63 and misses past it", Verify::full64Holder );
 		check( "a reset 64-slot holder misses every key, stale data aside", Verify::reset64MissesAll );
+		check( "all three unpublished read shapes agree, including past slot 64", Verify::unboundReadShapesAgree );
+
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
 			System.exit( 1 );
@@ -195,6 +197,29 @@ public final class Verify {
 				eq( a.get( new Key( "k" + ( i + 1 ) ) ), i + 1, "slot " + i + ( published ? " (bound)" : " (unbound)" ) );
 			}
 			if ( a.get( new Key( "k65" ) ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k65 hit a slot past a full 64-entry holder" );
+		}
+	}
+
+	/**
+	 * The three read shapes `ReadShapeBench` A/Bs must answer the same way, or the winner is just the shape that reads
+	 * fewer bytes. `readMask` duplicates `get`'s past-64 tail loop rather than calling it, so this is the only place
+	 * that copy is checked; 70 puts a live slot where the mask cannot see it.
+	 */
+	private static void unboundReadShapesAgree() {
+		for ( int n: new int[] { 5, 8, 13, 30, 50, 70 } ) {
+			KeyValueArrHashed a = build( false, n );
+			if ( a.size() != n ) throw new AssertionError( "expected " + n + " pairs, got " + a.size() );
+			for ( int i = 0; i < n; i++ ) {
+				Key k = new Key( "k" + ( i + 1 ) );
+				Object got = a.get( k );
+				if ( got == KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "get missed slot " + i + " at n=" + n );
+				eq( a.readScan( k ), got, "readScan vs get at n=" + n + " slot " + i );
+				eq( a.readMask( k ), got, "readMask vs get at n=" + n + " slot " + i );
+			}
+			Key miss = new Key( "absent-" + n );
+			if ( a.get( miss ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "get hit an absent key at n=" + n );
+			if ( a.readScan( miss ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "readScan hit an absent key at n=" + n );
+			if ( a.readMask( miss ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "readMask hit an absent key at n=" + n );
 		}
 	}
 

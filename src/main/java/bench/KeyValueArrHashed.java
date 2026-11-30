@@ -176,7 +176,12 @@ public final class KeyValueArrHashed {
 		return mask;
 	}
 
-	/** Tier 1 for an unpublished holder: a direct scalar scan, no mask and no {@code numberOfTrailingZeros}. */
+	/**
+	 * The unbound read, at every {@code n}: a direct scalar scan. Read round 25 - the mask loses on hits at every size
+	 * the sweep runs (5.21 vs 2.84 ns at n=5, 9.85 vs 5.95 at n=50) and ties on misses, because a hit breaks around
+	 * slot n/2 while {@code matchMask} always sweeps all {@code n}. The mask stays on the published path, where a torn
+	 * read retries and branch-free execution is worth its cost.
+	 */
 	private static Object scanSmall( long[] hashes, Object[] data, int n, long targetHash, Key key ) {
 		for ( int i = 0; i < n; i++ ) {
 			if ( hashes[i] == targetHash && key.equals( data[i * 2] ) ) return data[i * 2 + 1];
@@ -192,22 +197,40 @@ public final class KeyValueArrHashed {
 		if ( x.map != null ) return mapRead( x.map, key );
 		long targetHash = key.h64();
 		if ( !published ) {
-			int n = x.count;
-			long[] hs = x.hashes;
-			Object[] d = x.data;
-			if ( !NO_TIER && n <= 8 ) return scanSmall( hs, d, n, targetHash, key );
-			long mask = matchMask( hs, n, targetHash );
-			while ( mask != 0L ) {
-				int idx = Long.numberOfTrailingZeros( mask );
-				if ( key.equals( d[idx * 2] ) ) return d[idx * 2 + 1];
-				mask &= mask - 1L;
-			}
-			for ( int i = 64; i < n; i++ ) {
-				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) return d[i * 2 + 1];
-			}
-			return NOT_FOUND;
+			return scanSmall( x.hashes, x.data, x.count, targetHash, key );
 		}
 		return getBound( x, key, targetHash );
+	}
+
+	/**
+	 * Item 1's A/B: the scalar scan over the whole {@code n}, which is now what {@link #get} does on an unpublished
+	 * holder. Kept so {@code ReadShapeBench} can still price the shape against the mask it replaced. Fails fast on a
+	 * bound or converted holder so a cell that silently measures the published path cannot be mistaken for this one.
+	 */
+	Object readScan( Key key ) {
+		Holder x = h;
+		if ( published || x.map != null ) throw new IllegalStateException( "readScan needs an unpublished holder" );
+		return scanSmall( x.hashes, x.data, x.count, key.h64(), key );
+	}
+
+	/** Item 1's A/B: {@link #get}'s masked loop with the {@code n <= 8} tier removed, so the mask is priced at every {@code n}. */
+	Object readMask( Key key ) {
+		Holder x = h;
+		if ( published || x.map != null ) throw new IllegalStateException( "readMask needs an unpublished holder" );
+		long targetHash = key.h64();
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		int n = x.count;
+		long mask = matchMask( hs, n, targetHash );
+		while ( mask != 0L ) {
+			int idx = Long.numberOfTrailingZeros( mask );
+			if ( key.equals( d[idx * 2] ) ) return d[idx * 2 + 1];
+			mask &= mask - 1L;
+		}
+		for ( int i = 64; i < n; i++ ) {
+			if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) return d[i * 2 + 1];
+		}
+		return NOT_FOUND;
 	}
 
 	/** The published seqlock read: validated scan, retry on a torn epoch, lock as the last resort. */
