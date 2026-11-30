@@ -64,6 +64,9 @@ public class ScanBench {
 			hitKeys[ i ] = new Key( "k" + ( i + 1 ) );
 			missKeys[ i ] = new Key( "absent-" + i );
 		}
+		// c7's reuse buffer, sized to the capacity so keys( dst ) always reuses it. Allocated here rather than in a
+		// second @Setup because JMH does not order multiple setup methods, and the capacity is already derived above.
+		dstBound = new Key[ cap ];
 	}
 
 	private int cursor;
@@ -221,6 +224,37 @@ public class ScanBench {
 	@Benchmark
 	public Key[] keysEmptyBare() {
 		return bareReadHolder.keys();
+	}
+
+	/**
+	 * c7's allocation question, priced with {@code -prof gc}. {@code dstBound} is a per-thread buffer sized to the
+	 * capacity, so {@code keys( dst )} reuses it and allocates nothing; {@code keysBound} is the single allocation the
+	 * overload removes, and is the baseline the ratio is read against. The {@code alloc.rate.norm} row is the answer -
+	 * the ns column only says whether the fill loop itself is cheaper than the allocation, which it is not necessarily.
+	 */
+	Key[] dstBound;
+
+	@Benchmark
+	public Key[] keysBound() {
+		return phase2.keys();
+	}
+
+	@Benchmark
+	public Key[] keysDstBound() {
+		return phase2.keys( dstBound );
+	}
+
+	/**
+	 * Fallback-branch sanity check, not an allocation baseline: a buffer too small to reuse makes {@code keys( dst )}
+	 * build a fresh {@code new Key[ n ]} and discard the caller's array. {@code -prof gc} reports the same
+	 * {@code alloc.rate.norm} as {@code keysBound} at every size, because the discarded {@code new Key[ 1 ]} the
+	 * caller passes in never escapes - {@code keys( dst )} only reads {@code dst.length} - so C2 scalar-replaces
+	 * it and the per-op allocation is exactly one array. It exists to prove the branch cannot blow up when reuse
+	 * fails, not to price reuse against it.
+	 */
+	@Benchmark
+	public Key[] keysDstTooSmall() {
+		return phase2.keys( new Key[ 1 ] );
 	}
 
 	@Benchmark

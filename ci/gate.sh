@@ -30,6 +30,7 @@
 #   KNOBS='-Dkv.plainHolds=true -Dkv.noCas=true' ci/gate.sh gate overwrite   # measure a knob shape, not the shipped one
 #   ci/gate.sh gate delete           # the delete baseline, and the A/B c3 gets priced against
 #   ci/gate.sh gate empty            # the empty-scope read: c5's miss and keys() cells
+#   ci/gate.sh gate keys             # c7: keys() vs keys( dst ) - the alloc.rate.norm row is the answer
 #   TAG=desktop-stride2 ci/gate.sh gate stride2
 
 set -euo pipefail
@@ -74,7 +75,13 @@ case "$GATE" in
 	# c5's target: the read on a scope with nothing in it. `size` is irrelevant here - the read targets are
 	# trial-scoped and never written - so one sweep point is enough and keeps the leg short.
 	empty)   CELLS='ScanBench\.(missBare|missReadHolder|keysEmptyBound|keysEmptyBare)$'; SWEEP=13 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty)" >&2; exit 1 ;;
+	# c7's target: keys() against keys( dst ). The alloc.rate.norm row is the verdict, not the ns column - keys()
+	# builds a Key[n] per call and keys( dst ) must build nothing when the caller's buffer is big enough.
+	# keysDstTooSmall is the control for that claim: the same method on a buffer it cannot reuse, which must pay
+	# the allocation again. Keys are trial-scoped and the holder is never written, so `size` sweeps the occupancy
+	# the walk actually sees.
+	keys)    CELLS='ScanBench\.(keysBound|keysDstBound|keysDstTooSmall|keysEmptyBound|keysEmptyBare)$'; SWEEP=13,30,50 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then

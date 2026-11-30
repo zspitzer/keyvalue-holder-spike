@@ -387,7 +387,49 @@ public final class KeyValueArrHashed {
 		return pairUnderLock( index, out );
 	}
 
-	/** @return the keys in declaration order, as an array copy, or null when the holder has converted */
+	/**
+	 * c7: fill the caller's array instead of allocating one, like {@code UnifiedMap.KeySet.toArray( T[] )}. Reuse
+	 * {@code dst} whenever it is big enough and terminate it with a {@code null} when it is longer than the count, so
+	 * {@code dst} is the whole result and nothing is allocated. The {@code keys()} overload below stays available for
+	 * callers that want the allocation, which is what the benchmark compares against.
+	 * An empty scope is the one place the two overloads differ: {@code count == 0} sets {@code dst[ 0 ] = null} when
+	 * {@code dst.length > 0} and returns {@code dst} rather than the shared {@code EMPTY_KEYS}, because the caller
+	 * handed over a buffer and keeping its identity is the contract.
+	 * @return {@code dst} when it held at least {@code count} slots, otherwise a fresh array of exactly {@code count}
+	 */
+	Key[] keys( Key[] dst ) {
+		Holder x = h;
+		if ( x.map != null ) return keysFromMap( x.map, dst );
+		if ( !published ) {
+			int n = x.count;
+			Object[] d = x.data;
+			Key[] out = dst.length < n ? new Key[ n ] : dst;
+			for ( int i = 0; i < n; i++ ) out[ i ] = (Key) d[ i * 2 ];
+			if ( out.length > n ) out[ n ] = null;
+			return out;
+		}
+		for ( int spin = 0; spin < 64; spin++ ) {
+			x = h;
+			if ( x.map != null ) return keysFromMap( x.map, dst );
+			int e = (int) EPOCH.getAcquire( x );
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
+				continue;
+			}
+			int n = x.count;
+			Object[] d = x.data;
+			Key[] out = dst.length < n ? new Key[ n ] : dst;
+			for ( int i = 0; i < n; i++ ) out[ i ] = (Key) ELEMENT.getAcquire( d, i * 2 );
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) {
+				if ( out.length > n ) out[ n ] = null;
+				return out;
+			}
+		}
+		return keysUnderLock( dst );
+	}
+
+	/** @return the keys in declaration order as a newly allocated array, answering from the backing map once the holder has converted */
 	Key[] keys() {
 		Holder x = h;
 		if ( x.map != null ) return keysFromMap( x.map );
@@ -525,9 +567,16 @@ public final class KeyValueArrHashed {
 	}
 
 	private Key[] keysFromMap( Map<Key, Object> map ) {
-		Key[] out = new Key[ map.size() ];
+		return keysFromMap( map, EMPTY_KEYS );
+	}
+
+	/** The {@code keys( Key[] )} shape over a converted holder: reuse {@code dst} when it is big enough. */
+	private Key[] keysFromMap( Map<Key, Object> map, Key[] dst ) {
+		int n = map.size();
+		Key[] out = dst.length < n ? new Key[ n ] : dst;
 		int i = 0;
-		for ( Key k: map.keySet() ) out[i++] = k;
+		for ( Key k: map.keySet() ) out[ i++ ] = k;
+		if ( out.length > n ) out[ n ] = null;
 		return out;
 	}
 
@@ -591,14 +640,19 @@ public final class KeyValueArrHashed {
 	}
 
 	private Key[] keysUnderLock() {
+		return keysUnderLock( EMPTY_KEYS );
+	}
+
+	private Key[] keysUnderLock( Key[] dst ) {
 		lock();
 		try {
 			Holder x = h;
-			if ( x.map != null ) return keysFromMap( x.map );
+			if ( x.map != null ) return keysFromMap( x.map, dst );
 			int n = x.count;
-			Key[] out = new Key[n];
+			Key[] out = dst.length < n ? new Key[ n ] : dst;
 			Object[] d = x.data;
-			for ( int i = 0; i < n; i++ ) out[i] = (Key) d[i * 2];
+			for ( int i = 0; i < n; i++ ) out[ i ] = (Key) d[ i * 2 ];
+			if ( out.length > n ) out[ n ] = null;
 			return out;
 		}
 		finally {

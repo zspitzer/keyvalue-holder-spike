@@ -43,6 +43,7 @@ public final class Verify {
 		check( "a full 64-entry holder hits slot 63 and misses past it", Verify::full64Holder );
 		check( "a reset 64-slot holder misses every key, stale data aside", Verify::reset64MissesAll );
 		check( "all three unpublished read shapes agree, including past slot 64", Verify::unboundReadShapesAgree );
+		check( "keys( dst ) reuses, terminates, and agrees with keys()", Verify::keysDstReusesAndTerminates );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -437,6 +438,62 @@ public final class Verify {
 		if ( it.hasNext() ) throw new AssertionError( "iterator still has a step after the walk" );
 	}
 
+	/**
+	 * c7's contract. Reusing a caller array is the whole point of {@code keys( Key[] )}, so the identity of the
+	 * returned array is load-bearing: it must BE {@code dst} when {@code dst} was big enough, and a fresh array of
+	 * exactly {@code count} when it was not. The null terminator is what makes a reused long buffer a correct
+	 * result, and the stale tail past {@code count} is the bug it prevents - a buffer filled by a larger scope,
+	 * then handed to a smaller one, would otherwise read keys the scope no longer holds.
+	 */
+	private static void keysDstReusesAndTerminates() {
+		KeyValueArrHashed a = build( false, 13 );
+		Key[] want = a.keys();
+		Key[] big = new Key[ 20 ];
+		Key[] got = a.keys( big );
+		if ( got != big ) throw new AssertionError( "a big-enough dst was not reused - returned " + System.identityHashCode( got ) );
+		if ( got[ 13 ] != null ) throw new AssertionError( "dst[ 13 ] not null-terminated: " + got[ 13 ] );
+		if ( got[ 14 ] != null ) throw new AssertionError( "null terminator at the wrong slot: dst[ 14 ] is " + got[ 14 ] );
+		eqKeys( got, 13, want, "keys( dst )" );
+
+		// exact length: no terminator is written, because the array IS the result
+		Key[] exact = new Key[ 13 ];
+		if ( a.keys( exact ) != exact ) throw new AssertionError( "exact-length dst was not reused" );
+		if ( exact[ 12 ] == null ) throw new AssertionError( "exact-length dst did not fill the last slot" );
+
+		// too small: allocation is the only correct answer, and it must be exact-sized, not dst.length
+		Key[] small = new Key[ 4 ];
+		Key[] grown = a.keys( small );
+		if ( grown == small ) throw new AssertionError( "a too-small dst was reused - that cannot hold 13 keys" );
+		if ( grown.length != 13 ) throw new AssertionError( "grown to " + grown.length + ", expected 13" );
+
+		// the stale tail: fill the buffer from a 20-key scope, then read a 3-key scope through the same buffer
+		KeyValueArrHashed wide = build( false, 20 );
+		Key[] buf = new Key[ 20 ];
+		wide.keys( buf );
+		KeyValueArrHashed tiny = build( false, 3 );
+		tiny.keys( buf );
+		if ( buf[ 3 ] != null ) throw new AssertionError( "stale key past count: buf[ 3 ] is " + buf[ 3 ] );
+		eqKeys( buf, 3, tiny.keys(), "reused buffer after a shrink" );
+
+		// published holder and the converted map view must answer identically
+		KeyValueArrHashed bound = build( true, 13 );
+		Key[] buf2 = new Key[ 20 ];
+		if ( bound.keys( buf2 ) != buf2 ) throw new AssertionError( "published keys( dst ) did not reuse dst" );
+		eqKeys( buf2, 13, bound.keys(), "published keys( dst )" );
+		if ( buf2[ 13 ] != null ) throw new AssertionError( "published keys( dst ) not terminated" );
+
+		KeyValueArrHashed conv = build( true, 13 );
+		conv.convert( true );
+		Key[] buf3 = new Key[ 20 ];
+		conv.keys( buf3 );
+		eqKeys( buf3, 13, conv.keys(), "converted keys( dst )" );
+		if ( buf3[ 13 ] != null ) throw new AssertionError( "converted keys( dst ) not terminated" );
+
+		// the degenerate caller: a buffer of 1 against a 13-key scope allocates, and still answers correctly
+		Key[] one = bound.keys( new Key[ 1 ] );
+		eqKeys( one, 13, bound.keys(), "too-small published keys( dst )" );
+	}
+
 
 	// ---- the cascade: three probes, three modes ----
 	//
@@ -510,6 +567,16 @@ public final class Verify {
 		Key[] out = new Key[ vs.length ];
 		for ( int i = 0; i < vs.length; i++ ) out[ i ] = new Key( "k" + ( vs[ i ] ) );
 		return out;
+	}
+
+	/**
+	 * Compare only the first {@code n} slots. A reused buffer is deliberately longer than the result it carries,
+	 * so {@code Arrays.toString} on the whole array compares trailing slots the holder never wrote.
+	 */
+	private static void eqKeys( Key[] filled, int n, Key[] want, String what ) {
+		if ( !Arrays.toString( Arrays.copyOf( filled, n ) ).equals( Arrays.toString( want ) ) ) {
+			throw new AssertionError( what + ": " + Arrays.toString( Arrays.copyOf( filled, n ) ) + " != " + Arrays.toString( want ) );
+		}
 	}
 
 	private static void eq( Object a, Object b, String what ) {
