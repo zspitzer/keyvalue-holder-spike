@@ -82,6 +82,15 @@ on:
         type: choice
         options: [ 'default', '16' ]
         default: 'default'
+      knobs:
+        # The model's A/B sysprops, threaded into BOTH legs. Without this a dispatch measures the
+        # shipped shape: the gate leg reports the CAS overwrite, and a clean jcstress arm says
+        # nothing about plain holds, because the fork never ran -Dkv.plainHolds. Round 22's -59%
+        # and the arm64 ordering claim are both knob-shaped, so the knob has to reach the fork.
+        description: 'Sysprops for every fork, e.g. -Dkv.plainHolds=true -Dkv.noCas=true'
+        type: string
+        default: ''
+
       profile:
         # The follow-up that turns the n=50 delta into a mechanism. perfasm if the runner allows
         # perf, else the gc + stack profilers with a warning saying why. Never fails the job.
@@ -118,7 +127,7 @@ jobs:
 
       - name: jcstress
         if: ${{ inputs.stress != 'off' }}
-        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results
+        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results "${{ inputs.knobs }}"
 
       # THE NEGATIVE CONTROL. Without it every green run above is worthless: a suite that cannot
       # observe a torn read passes trivially. -Dkv.novalidate=true drops the epoch re-validation
@@ -180,6 +189,9 @@ jobs:
           if [ "${{ inputs.maxvector }}" != "default" ]; then
             export JVM_FLAGS="${JVM_FLAGS:-} -XX:MaxVectorSize=${{ inputs.maxvector }}"
           fi
+          # knobs are the model sysprops (-Dkv.plainHolds / -Dkv.noCas). A gate leg without them
+          # measures the shipped shape, which is not the shape a round recorded.
+          export JVM_FLAGS="${JVM_FLAGS:-} ${{ inputs.knobs }}"
           bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
           test "${PIPESTATUS[0]}" -eq 0
 
@@ -192,7 +204,7 @@ jobs:
           # not a decision.
           TAG="${{ inputs.tag }}"
           TAG="${TAG:-ci-${{ inputs.gate }}}"
-          TAG="$TAG" SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          TAG="$TAG" SHARDS=4 OUT=. KNOBS="${{ inputs.knobs }}" bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
       - name: profile the scan (why does putScan degrade with n)
@@ -240,6 +252,7 @@ jobs:
             echo "| vector (host default) | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
             FORK_FLAGS="$( [ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord" || echo "<none>" )$( [ "${{ inputs.maxvector }}" != "default" ] && echo " -XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "" )"
             echo "| grid fork flags | \`superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}\` -> \`$FORK_FLAGS\` |"
+            echo "| fork knobs | \`${{ inputs.knobs }}\` |"
             echo
           } >> "$S"
 
@@ -388,7 +401,7 @@ jobs:
 
       - name: jcstress
         if: ${{ inputs.stress != 'off' }}
-        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results
+        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results "${{ inputs.knobs }}"
 
       # NOTE: no negative control here, and that is deliberate. The control depends on store
       # reordering, which x86 does not do, so it cannot fire on this host. Running it anyway would
@@ -406,6 +419,9 @@ jobs:
           if [ "${{ inputs.maxvector }}" != "default" ]; then
             export JVM_FLAGS="${JVM_FLAGS:-} -XX:MaxVectorSize=${{ inputs.maxvector }}"
           fi
+          # knobs are the model sysprops (-Dkv.plainHolds / -Dkv.noCas). A gate leg without them
+          # measures the shipped shape, which is not the shape a round recorded.
+          export JVM_FLAGS="${JVM_FLAGS:-} ${{ inputs.knobs }}"
           bash ci/jmh-grid.sh "${{ inputs.grid }}" 2>&1 | tee grid.txt
           test "${PIPESTATUS[0]}" -eq 0
 
@@ -418,7 +434,7 @@ jobs:
           # not a decision.
           TAG="${{ inputs.tag }}"
           TAG="${TAG:-ci-${{ inputs.gate }}}"
-          TAG="$TAG" SHARDS=4 OUT=. bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
+          TAG="$TAG" SHARDS=4 OUT=. KNOBS="${{ inputs.knobs }}" bash ci/gate.sh gate "${{ inputs.gate }}" 2>&1 | tee gate.txt
           test "${PIPESTATUS[0]}" -eq 0
 
 
@@ -461,6 +477,7 @@ jobs:
             echo "| vector (host default) | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
             FORK_FLAGS="$( [ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord" || echo "<none>" )$( [ "${{ inputs.maxvector }}" != "default" ] && echo " -XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "" )"
             echo "| grid fork flags | \`superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}\` -> \`$FORK_FLAGS\` |"
+            echo "| fork knobs | \`${{ inputs.knobs }}\` |"
             echo
             ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
             echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"

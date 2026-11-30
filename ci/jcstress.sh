@@ -13,9 +13,13 @@
 
 set -euo pipefail
 
-MODE="${1:?usage: ci/jcstress.sh <mode> <repeat> <results-dir>}"
-REPEAT="${2:?usage: ci/jcstress.sh <mode> <repeat> <results-dir>}"
-RESULTS="${3:?usage: ci/jcstress.sh <mode> <repeat> <results-dir>}"
+MODE="${1:?usage: ci/jcstress.sh <mode> <repeat> <results-dir> [knobs]}"
+REPEAT="${2:?usage: ci/jcstress.sh <mode> <repeat> <results-dir> [knobs]}"
+RESULTS="${3:?usage: ci/jcstress.sh <mode> <repeat> <results-dir> [knobs]}"
+# The model's A/B sysprops, e.g. "-Dkv.plainHolds=true -Dkv.noCas=true". Optional, and recorded
+# below: an arm run WITHOUT them tests the shipped shape, so a clean arm says nothing about the
+# knob a round is asking about. Same distinction as gate.sh's `# jvm_flags=` header.
+KNOBS="${4:-}"
 
 JAR="jcstress/target/jcstress.jar"
 if [ ! -f "$JAR" ]; then
@@ -24,8 +28,8 @@ if [ ! -f "$JAR" ]; then
 fi
 
 : > jcstress.txt
+echo "# knobs=${KNOBS:-<none>}" | tee -a jcstress.txt
 rc=0
-
 # Do NOT pass -c. The runner's core count is load-bearing: jcstress runs one thread per @Actor,
 # and with fewer threads than an arm needs it does not error - it prints
 #   "N actors: No scheduling is possible, these tests would not run."
@@ -43,14 +47,14 @@ for i in $(seq 1 "$REPEAT"); do
 	java -jar "$JAR" \
 		-v \
 		-m "$MODE" \
-		-jvmArgs "-XX:+UnlockDiagnosticVMOptions" \
+		-jvmArgs "-XX:+UnlockDiagnosticVMOptions ${KNOBS}" \
 		-r "$RESULTS/$i" 2>&1 \
 		| grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a jcstress.txt || rc=1
 done
 
 # Summarise into a SEPARATE file: grepping a file you are appending to in the same pipeline races.
 {
-	echo "--- per-arm summary"
+	echo "--- per-arm summary (knobs=${KNOBS:-<none>})"
 	grep -E '\[(OK|FAILED)\].*bench\.' jcstress.txt || true
 	echo "--- failures"
 	grep -Ei 'FAILED|Observed forbidden state' jcstress.txt || true

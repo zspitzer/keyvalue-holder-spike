@@ -27,6 +27,7 @@
 #   ci/gate.sh gate stride2          # the item 5 layout gate
 #   ci/gate.sh baseline stride2      # copy the current capture into the baseline
 #   JMH_FLAGS=-XX:ArrayOperationPartialInlineSize=64 ci/gate.sh gate stride2
+#   KNOBS='-Dkv.plainHolds=true -Dkv.noCas=true' ci/gate.sh gate overwrite   # measure a knob shape, not the shipped one
 #   TAG=desktop-stride2 ci/gate.sh gate stride2
 
 set -euo pipefail
@@ -36,7 +37,9 @@ GATE="${2:-stride2}"
 JAR="${JAR:-target/benchmarks.jar}"
 TAG_SRC="${TAG:-}"
 OUT="${OUT:-test-output/analysis}"
-JVM_FLAGS="${JMH_FLAGS:-}"
+# KNOBS is the model's sysprop axis (-Dkv.plainHolds / -Dkv.noCas), kept separate from JMH_FLAGS
+# so a JVM-flag probe and a code-shape A/B stay distinguishable in the capture header.
+JVM_FLAGS="${JMH_FLAGS:-} ${KNOBS:-}"
 
 case "$ARM" in
 	smoke)   F=1; WI=2; I=3; W=300ms; R=300ms ;;
@@ -82,6 +85,7 @@ CAPTURE="$OUT/$TAG.txt"
 	echo "# cpu=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' || echo '?')"
 	echo "# vector_flags=$(java $JVM_FLAGS -XX:+UnlockDiagnosticVMOptions -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E '^( *)intx MaxVectorSize|^( *)bool UseSuperWord|^( *)int UseAVX|^( *)intx ArrayOperationPartialInlineSize' | awk '{print $2 "=" $4}' | tr '\n' ' ')"
 	echo "# jvm_flags=${JVM_FLAGS:-<none>}"
+	echo "# knobs=${KNOBS:-<none>}"
 	echo "# sweep=$SWEEP"
 	echo "# cells=$CELLS"
 	echo "# shards=${SHARDS:-1}"
