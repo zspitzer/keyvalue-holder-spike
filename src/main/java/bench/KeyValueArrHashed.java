@@ -40,6 +40,9 @@ public final class KeyValueArrHashed {
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
 
+	/** Phase 6 item 2: the unbound read scans through the constant-8 peel. `-Dkv.noPeel=true` reads the variable-trip shape against it. */
+	static final boolean NO_PEEL = Boolean.getBoolean( "kv.noPeel" );
+
 	/** Lazy growth floor, matching {@code KeyValueHolder.floor}: 8 slots on the first put of an empty holder. */
 	static final int LAZY_FLOOR = Integer.getInteger( "kv.growfloor", 8 );
 
@@ -157,6 +160,26 @@ public final class KeyValueArrHashed {
 		return mask;
 	}
 
+	/**
+	 * Item 2: {@link #matchMask}'s trip count comes from {@code n}, so C2 cannot prove a fixed count and
+	 * never vectorises it. Blocks of a compile-time constant 8 do; the remainder stays scalar.
+	 * A/B with {@code -Dkv.noPeel=true} to read the old shape against the new one.
+	 */
+	private static long matchMaskPeeled( long[] hashes, int n, long targetHash ) {
+		long mask = 0L;
+		int limit = n < 64 ? n : 64;
+		int i = 0;
+		for ( ; i + 8 <= limit; i += 8 ) {
+			for ( int j = 0; j < 8; j++ ) {
+				mask |= ( hashes[ i + j ] == targetHash ) ? ( 1L << ( i + j ) ) : 0L;
+			}
+		}
+		for ( ; i < limit; i++ ) {
+			mask |= ( hashes[ i ] == targetHash ) ? ( 1L << i ) : 0L;
+		}
+		return mask;
+	}
+
 	// ---- reads ----
 
 	/** @return the value for the key, or {@code NOT_FOUND}; a converted holder answers through its map */
@@ -168,7 +191,7 @@ public final class KeyValueArrHashed {
 			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
-			long mask = matchMask( hs, n, targetHash );
+			long mask = NO_PEEL || n > 8 ? matchMask( hs, n, targetHash ) : matchMaskPeeled( hs, n, targetHash );
 			while ( mask != 0L ) {
 				int idx = Long.numberOfTrailingZeros( mask );
 				if ( key.equals( d[idx * 2] ) ) return d[idx * 2 + 1];

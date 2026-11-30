@@ -154,6 +154,21 @@ Run `46325668563`, sha `eb88aca`, `arch=both`, success. This is the first round 
 Arm repeats round 7 exactly. x86 now reads **n=30 as a win** (0.92×) where arm reads a loss (1.07×) — so n=30 is genuinely marginal rather than one arch being wrong, and the crossover sits between 13 and 30 depending on the host. Everything above n=30 is a loss on all three hosts, which is the verdict item 5 rests on.
 
 One cosmetic gap in `summary.md`: the `grid fork flags` row prints the literal `$([ "on" = "off" ] && ...)` instead of the resolved flags, because the quotes around the substitution stop bash expanding it.
+## Rounds 10–13 — desktop gate, `mask`, 2026-11-29 — item 2's peel, and it is a tier
+
+`r10-mask-peel.txt` (peel everywhere), `r11-mask-nopeel.txt` (the existing variable-trip `matchMask`), `r12-mask-tiered.txt` and `r13-mask-tiered.txt` (peel only when `n <= 8`). Cell: `getHitHolderBare`, `-f 3 -wi 3 -i 8`, unsharded, `ArrayOperationPartialInlineSize=0 MaxVectorSize=64 UseAVX=3`.
+
+| n | no peel | peel everywhere | tiered (r13) |
+| --: | --: | --: | --: |
+| 5 | 5.04 | 5.07 | 5.30 |
+| 8 | 4.14 | **2.95** | **3.78** |
+| 13 | 4.51 | 4.64 | 4.53 |
+| 30 | 6.58 | 7.57 | 6.76 |
+| 50 | 8.46 | 9.75 | 9.39 |
+
+The constant-8 block pays exactly at `n == 8` (−29% against the variable trip count) and costs everywhere above it, because `mask |= ... (1L << (i+j))` inside a nested loop is not a shape SuperWord vectorises — past 8 you get loop overhead, not SIMD. So item 2 is a tier, not a win: peel for `n <= 8`, the existing loop above it. `verify.bat` passes with the peel wired in.
+
+`r12-mask-tiered` came back with bars ±0.54 at n=13 and ±2.33 at n=50 against ±0.015 and ±0.223 in `r13` — same code, same flags, so that round is machine noise and is not used. Repeat-before-believing applies on the desktop too, not just on the shared runners.
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:

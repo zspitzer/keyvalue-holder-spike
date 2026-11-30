@@ -238,7 +238,8 @@ jobs:
             echo "| java | $(java -version 2>&1 | head -1) |"
             # Host default, i.e. what a bare `java` would use. NOT what the measurement fork ran.
             echo "| vector (host default) | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
-            echo '| grid fork flags | `superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}` -> '"'"'$([ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord " || echo "")$( [ "${{ inputs.maxvector }}" != "default" ] && echo "-XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "<no width cap>")'"'"' |'
+            FORK_FLAGS="$( [ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord" || echo "<none>" )$( [ "${{ inputs.maxvector }}" != "default" ] && echo " -XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "" )"
+            echo "| grid fork flags | \`superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}\` -> \`$FORK_FLAGS\` |"
             echo
           } >> "$S"
 
@@ -458,7 +459,8 @@ jobs:
             echo "| java | $(java -version 2>&1 | head -1) |"
             # Host default, i.e. what a bare `java` would use. NOT what the measurement fork ran.
             echo "| vector (host default) | $(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'MaxVectorSize' | awk '{print $4}') bytes, UseSuperWord=$(java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -E 'UseSuperWord ' | awk '{print $4}') |"
-            echo '| grid fork flags | `superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}` -> '"'"'$([ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord " || echo "")$( [ "${{ inputs.maxvector }}" != "default" ] && echo "-XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "<no width cap>")'"'"' |'
+            FORK_FLAGS="$( [ "${{ inputs.superword }}" = "off" ] && echo "-XX:-UseSuperWord" || echo "<none>" )$( [ "${{ inputs.maxvector }}" != "default" ] && echo " -XX:MaxVectorSize=${{ inputs.maxvector }}" || echo "" )"
+            echo "| grid fork flags | \`superword=${{ inputs.superword }} maxvector=${{ inputs.maxvector }}\` -> \`$FORK_FLAGS\` |"
             echo
             ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
             echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
