@@ -66,7 +66,7 @@ done
 # the transcript. Count what is named and fail loudly if the suite is short.
 EXPECTED_ARMS="BlindAppendVsPublish PublishThenRead AppendPublishVsGet UpdateVsGet
 UpdatePairVsGet GrowthVsGet ConvertVsGet ConvertVsPut DeleteShiftVsPositional IteratorPairVsDelete
-DeleteThenKeysArbiter DeleteCompactionVsKeys DeleteCompactionVsGetAt ResetVsGet"
+DeleteThenKeysArbiter DeleteCompactionVsKeys DeleteCompactionVsGetAt ResetVsGet WalkVsDelete"
 
 named=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.[A-Za-z]+' jcstress.txt \
 	| sed -E 's/.*\.//' | sort -u)

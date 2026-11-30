@@ -9,6 +9,11 @@ import org.openjdk.jcstress.annotations.Arbiter;
 import org.openjdk.jcstress.annotations.Description;
 import org.openjdk.jcstress.annotations.JCStressTest;
 import org.openjdk.jcstress.annotations.Outcome;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Set;
+
 import org.openjdk.jcstress.annotations.State;
 import org.openjdk.jcstress.infra.results.LL_Result;
 import org.openjdk.jcstress.infra.results.LLL_Result;
@@ -181,6 +186,66 @@ public final class KeyValueStress {
 			// The result is serialized by jcstress, so record the key name, not the Key instance.
 			r.r1 = ( (Key) out[ 0 ] ).key();
 			r.r2 = code( out[ 1 ] );
+		}
+	}
+
+	// ---- a full walk against a delete: the race IteratorPairVsDelete cannot see ----
+
+	/**
+	 * `IteratorPairVsDelete` reads ONE slot. A `for-in` walk steps slot to slot, so it can straddle a compaction
+	 * shift mid-walk and emit a key from the pre-shift layout next to a key from the post-shift one. The two
+	 * failures that matter are a key paired with the wrong value, and the same key emitted twice as it slides
+	 * left. Neither is visible to a single-slot read, which is why this arm exists.
+	 */
+	@JCStressTest
+	@Description( "a for-in walk racing a delete must pair every key with its own value and emit each key once" )
+	@Outcome( id = "ok", expect = ACCEPTABLE, desc = "every step paired a key with its own value, no key twice" )
+	@Outcome( id = "torn", expect = FORBIDDEN, desc = "a key paired with a value another slot owns" )
+	@Outcome( id = "dup", expect = FORBIDDEN, desc = "the same key emitted twice in one walk" )
+	@Outcome( id = "nullpair", expect = FORBIDDEN, desc = "a slot the count advertises but nothing filled" )
+	@Outcome( expect = FORBIDDEN, desc = "anything else" )
+	@State
+	public static class WalkVsDelete {
+
+		// capacity 4 pairs: k1..k4, so removing k2 compacts k3 and k4 down one slot under the walker
+		final KeyValueArrHashed a = of( 4 );
+
+		volatile String verdict;
+
+		@Actor
+		public void walker() {
+			Set<String> seen = new HashSet<>();
+			Iterator<Map.Entry<Key, Object>> it = a.entryIterator();
+			while ( it.hasNext() ) {
+				Map.Entry<Key, Object> e = it.next();
+				// The Entry is reused across the walk, so both halves are read before the next step.
+				String name = e.getKey().key();
+				Object value = e.getValue();
+				if ( !seen.add( name ) ) {
+					verdict = "dup";
+					return;
+				}
+				if ( value == null || value == KeyValueArrHashed.NOT_FOUND ) {
+					verdict = "nullpair";
+					return;
+				}
+				// of(4) stores k<N> -> N, so a value that is not its own key's number is a straddled pair
+				if ( !Integer.valueOf( Integer.parseInt( name.substring( 1 ) ) ).equals( value ) ) {
+					verdict = "torn";
+					return;
+				}
+			}
+			verdict = "ok";
+		}
+
+		@Actor
+		public void deleter() {
+			a.remove( K2 );
+		}
+
+		@Arbiter
+		public void arbiter( L_Result r ) {
+			r.r1 = verdict == null ? "err" : verdict;
 		}
 	}
 
