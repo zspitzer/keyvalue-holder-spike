@@ -43,8 +43,7 @@ JVM_FLAGS="${JMH_FLAGS:-} ${KNOBS:-}"
 
 case "$ARM" in
 	smoke)   F=1; WI=2; I=3; W=300ms; R=300ms ;;
-	gate)    F=3; WI=3; I=8; W=500ms; R=500ms ;;
-	baseline) OUT_COPY=1 ;;
+	gate)    F="${F:-3}"; WI="${WI:-3}"; I="${I:-8}"; W="${W:-500ms}"; R="${R:-500ms}" ;;
 	*) echo "unknown arm '$ARM' (smoke|gate|baseline)" >&2; exit 1 ;;
 esac
 
@@ -59,9 +58,13 @@ case "$GATE" in
 	# n=100 is the first size past matchMask's 64-slot window, so it is the only sweep point that prices the
 	# mask's tail loop. r26-r28 (5..50) never measured that cost.
 	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50,100 ;;
+	# Bound-path mask-vs-scan A/B: hits and misses at n=100, where matchMask's 64-slot window runs out.
+	# LhmSync rides along as the control, and misses matter because a word-wise hash compare is exactly
+	# what makes a miss cheap at large n.
+	bound100) CELLS='ShapeBench\.get(Hit|Miss)(HolderBound|LhmSync)$'; SWEEP=13,30,50,100 ;;
 	converted) CELLS='ShapeBench\.(getHitHolderConverted|getHitHmSync|getHitLhmSync|getMissHolderConverted|getMissHmSync|getMissLhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	putmask) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare|putOverwriteHmSync|putOverwriteLhmSync)$'; SWEEP=5,8,13,30,50 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|converted|putmask)" >&2; exit 1 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|putmask)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
