@@ -138,6 +138,22 @@ Run `46324499114`, sha `ac269b7`, both arches, the first ratios-only dispatch. T
 | 50 | 1.26× | 1.27× | 1.45× | 1.25× |
 
 **Arm repeats to ±0.01×; x86 swings ~0.3× between rounds.** Same flags, same runner type, nothing changed in the jar. Both arches still matter equally — x86 is not decorative output, it just needs more rounds or a bigger `repeat` before its ratio resolves a threshold. Round 8 dispatched arm alone by mistake; round 9 goes back to `arch=both` with `repeat=2`.
+
+## Round 9 — CI gate, `stride2`, sharded 4, JDK 27, `stress=off repeat=2`, 2026-11-29 — the capture and the summary both land locally
+
+Run `46325668563`, sha `eb88aca`, `arch=both`, success. This is the first round that downloaded cleanly end to end: `r9-stride2.txt`, `r9-stride2-shard0..2.txt/json` and `summary.md` in each artifact. Absolute ns still mean nothing on a shared runner; the ratios do.
+
+| n | arm | x86 | desktop (round 2) |
+| --: | --: | --: | --: |
+| 5 | 0.59× | 0.55× | 0.48× |
+| 8 | 0.77× | 0.64× | 0.72× |
+| 13 | 0.98× | 0.79× | 0.86× |
+| 30 | 1.07× | 0.92× | 0.97× |
+| 50 | 1.27× | 1.36× | 1.16× |
+
+Arm repeats round 7 exactly. x86 now reads **n=30 as a win** (0.92×) where arm reads a loss (1.07×) — so n=30 is genuinely marginal rather than one arch being wrong, and the crossover sits between 13 and 30 depending on the host. Everything above n=30 is a loss on all three hosts, which is the verdict item 5 rests on.
+
+One cosmetic gap in `summary.md`: the `grid fork flags` row prints the literal `$([ "on" = "off" ] && ...)` instead of the resolved flags, because the quotes around the substitution stop bash expanding it.
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
