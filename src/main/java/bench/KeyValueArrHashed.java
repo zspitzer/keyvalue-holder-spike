@@ -40,8 +40,8 @@ public final class KeyValueArrHashed {
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
 
-	/** Phase 6 item 2: the unbound read scans through the constant-8 peel. `-Dkv.noPeel=true` reads the variable-trip shape against it. */
-	static final boolean NO_PEEL = Boolean.getBoolean( "kv.noPeel" );
+	/** Item 2 A/B: `-Dkv.noTier=true` reads the mask loop at every size, with the tier-1 scan disabled. */
+	static final boolean NO_TIER = Boolean.getBoolean( "kv.noTier" );
 
 	/** Lazy growth floor, matching {@code KeyValueHolder.floor}: 8 slots on the first put of an empty holder. */
 	static final int LAZY_FLOOR = Integer.getInteger( "kv.growfloor", 8 );
@@ -146,8 +146,9 @@ public final class KeyValueArrHashed {
 	}
 
 	/**
-	 * Counted reduction loop with zero early exits or method calls so C2 SuperWord auto-vectorizes
-	 * it onto SIMD registers (8-wide AVX-512 {@code vpcmpeqq} on Zen 5).
+	 * Counted reduction loop bounded by `n`, so a small-capacity holder never reads past its array. C2 range-check
+	 * eliminates it and vectorises it as-is (round 15: `-XX:-UseSuperWord` costs +24% at n=50), so a fixed 64-iteration
+	 * trip count buys nothing but dead-slot work - measured +24% against this loop at n=50 (round 18).
 	 *
 	 * @return bitmask of matching indices in {@code [0, min(n, 64))}, or {@code 0L} on miss
 	 */
@@ -160,24 +161,12 @@ public final class KeyValueArrHashed {
 		return mask;
 	}
 
-	/**
-	 * Item 2: {@link #matchMask}'s trip count comes from {@code n}, so C2 cannot prove a fixed count and
-	 * never vectorises it. Blocks of a compile-time constant 8 do; the remainder stays scalar.
-	 * A/B with {@code -Dkv.noPeel=true} to read the old shape against the new one.
-	 */
-	private static long matchMaskPeeled( long[] hashes, int n, long targetHash ) {
-		long mask = 0L;
-		int limit = n < 64 ? n : 64;
-		int i = 0;
-		for ( ; i + 8 <= limit; i += 8 ) {
-			for ( int j = 0; j < 8; j++ ) {
-				mask |= ( hashes[ i + j ] == targetHash ) ? ( 1L << ( i + j ) ) : 0L;
-			}
+	/** Tier 1 for an unpublished holder: a direct scalar scan, no mask and no {@code numberOfTrailingZeros}. */
+	private static Object scanSmall( long[] hashes, Object[] data, int n, long targetHash, Key key ) {
+		for ( int i = 0; i < n; i++ ) {
+			if ( hashes[i] == targetHash && key.equals( data[i * 2] ) ) return data[i * 2 + 1];
 		}
-		for ( ; i < limit; i++ ) {
-			mask |= ( hashes[ i ] == targetHash ) ? ( 1L << i ) : 0L;
-		}
-		return mask;
+		return NOT_FOUND;
 	}
 
 	// ---- reads ----
@@ -191,7 +180,8 @@ public final class KeyValueArrHashed {
 			int n = x.count;
 			long[] hs = x.hashes;
 			Object[] d = x.data;
-			long mask = NO_PEEL || n > 8 ? matchMask( hs, n, targetHash ) : matchMaskPeeled( hs, n, targetHash );
+			if ( !NO_TIER && n <= 8 ) return scanSmall( hs, d, n, targetHash, key );
+			long mask = matchMask( hs, n, targetHash );
 			while ( mask != 0L ) {
 				int idx = Long.numberOfTrailingZeros( mask );
 				if ( key.equals( d[idx * 2] ) ) return d[idx * 2 + 1];
@@ -219,15 +209,24 @@ public final class KeyValueArrHashed {
 			long[] hs = x.hashes;
 			Object[] d = x.data;
 			Object found = NOT_FOUND;
-			long mask = matchMask( hs, n, targetHash );
-			while ( mask != 0L ) {
-				int idx = Long.numberOfTrailingZeros( mask );
-				Object k = ELEMENT.getAcquire( d, idx * 2 );
-				if ( key.equals( k ) ) {
-					found = ELEMENT.getAcquire( d, idx * 2 + 1 );
-					break;
+			if ( !NO_TIER && n <= 8 ) {
+				for ( int i = 0; i < n; i++ ) {
+					if ( hs[i] == targetHash && key.equals( ELEMENT.getAcquire( d, i * 2 ) ) ) {
+						found = ELEMENT.getAcquire( d, i * 2 + 1 );
+						break;
+					}
 				}
-				mask &= mask - 1L;
+			} else {
+				long mask = matchMask( hs, n, targetHash );
+				while ( mask != 0L ) {
+					int idx = Long.numberOfTrailingZeros( mask );
+					Object k = ELEMENT.getAcquire( d, idx * 2 );
+					if ( key.equals( k ) ) {
+						found = ELEMENT.getAcquire( d, idx * 2 + 1 );
+						break;
+					}
+					mask &= mask - 1L;
+				}
 			}
 			if ( found == NOT_FOUND && n > 64 ) {
 				for ( int i = 64; i < n; i++ ) {

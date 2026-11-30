@@ -48,7 +48,8 @@ public final class Key {
 			h = ( h * hmult ) ^ ht[ ch & 0xff ];
 			h = ( h * hmult ) ^ ht[ ( ch >>> 8 ) & 0xff ];
 		}
-		return h;
+		// 0L is reserved for a cleared or padding slot, so a real hash must never be 0L.
+		return h == 0L ? 1L : h;
 	}
 
 	/** What the holder scan reads instead of recomputing a hash per lookup. */

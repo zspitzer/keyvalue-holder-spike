@@ -39,6 +39,8 @@ public final class Verify {
 		check( "cascade: all three modes agree on a passed argument", Verify::cascadeModesAgree );
 		check( "a key is absent only once, so append-at-n cannot be a benchmark cell", Verify::appendKeyIsAbsent );
 		check( "the n-series probe hits at every n it sweeps", Verify::nSeriesProbeHits );
+		check( "a full 64-entry holder hits slot 63 and misses past it", Verify::full64Holder );
+		check( "a reset 64-slot holder misses every key, stale data aside", Verify::reset64MissesAll );
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
 			System.exit( 1 );
@@ -177,6 +179,36 @@ public final class Verify {
 				if ( v == KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "n-series probe misses at n=" + n + " (holder is " + ( h == bound ? "bound" : "unbound" ) + ")" );
 				eq( v, n / 2 + 1, "n-series probe value at " + n );
 			}
+		}
+	}
+
+	/**
+	 * Tier 2 reads a fixed 64 slots, so a holder that is exactly full is where a `1L << 64` shift would wipe the mask:
+	 * slot 63 is the last legal bit, and slot 64 does not exist. Checked bound and unbound, with a miss past the end.
+	 */
+	private static void full64Holder() {
+		for ( boolean published: new boolean[] { false, true } ) {
+			KeyValueArrHashed a = build( published, 64 );
+			if ( a.size() != 64 ) throw new AssertionError( "expected 64 pairs, got " + a.size() );
+			for ( int i = 0; i < 64; i++ ) {
+				eq( a.get( new Key( "k" + ( i + 1 ) ) ), i + 1, "slot " + i + ( published ? " (bound)" : " (unbound)" ) );
+			}
+			if ( a.get( new Key( "k65" ) ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k65 hit a slot past a full 64-entry holder" );
+		}
+	}
+
+	/**
+	 * `reset()` drops the count but keeps the arrays, so a 64-slot holder still holds the old hashes and data. A read
+	 * must miss every one of them - the tier-2 loop reads all 64 slots whether or not `n` says they are live.
+	 */
+	private static void reset64MissesAll() {
+		KeyValueArrHashed a = build( true, 64 );
+		Key[] probes = new Key[ 64 ];
+		for ( int i = 0; i < 64; i++ ) probes[ i ] = new Key( "k" + ( i + 1 ) );
+		a.reset();
+		if ( a.size() != 0 ) throw new AssertionError( "size after reset is " + a.size() );
+		for ( int i = 0; i < 64; i++ ) {
+			if ( a.get( probes[ i ] ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k" + ( i + 1 ) + " still hits after reset" );
 		}
 	}
 
