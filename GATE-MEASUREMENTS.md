@@ -169,6 +169,37 @@ One cosmetic gap in `summary.md`: the `grid fork flags` row prints the literal `
 The constant-8 block pays exactly at `n == 8` (−29% against the variable trip count) and costs everywhere above it, because `mask |= ... (1L << (i+j))` inside a nested loop is not a shape SuperWord vectorises — past 8 you get loop overhead, not SIMD. So item 2 is a tier, not a win: peel for `n <= 8`, the existing loop above it. `verify.bat` passes with the peel wired in.
 
 `r12-mask-tiered` came back with bars ±0.54 at n=13 and ±2.33 at n=50 against ±0.015 and ±0.223 in `r13` — same code, same flags, so that round is machine noise and is not used. Repeat-before-believing applies on the desktop too, not just on the shared runners.
+
+### Rounds 14–16 — the same cell with the vector flags changed
+
+| n | r13 tiered | r14 `-XX:ArrayOperationPartialInlineSize=64` | r15 `-XX:-UseSuperWord` |
+| --: | --: | --: | --: |
+| 5 | 5.30 | 5.53 | 5.38 |
+| 8 | 3.78 | 3.85 | 4.09 |
+| 13 | 4.53 | 4.92 | 4.78 |
+| 30 | 6.76 | 7.53 | 8.13 |
+| 50 | 9.39 | 9.53 | **11.62** |
+
+`ArrayOperationPartialInlineSize=64` is not a win — the JDK's `ArraysSupport.mismatch` intrinsic does not beat the hand-written loop here, and both probe runs came back with bars wider than r13's (±1.23 and ±1.11 at n=30 against ±0.135), so treat these as directional. Turning `UseSuperWord` off costs +24% at n=50, which is the evidence that the vectorised mask is doing real work at large `n` and that item 2's "still unvectorised above 8" is worth attacking.
+
+**Round 16 is a diagnosis, not a measurement.** A chained background run (`gate mask` twice, sequential) exited 127 with `./ci/gate.sh: line 133: i: command not found` after the second leg, because `ci/gate.sh` was edited while it was executing — bash re-reads the script at its current offset, so shifting lines makes it run a fragment. Both captures in that task (`r14-mask-inline`, `r15-mask-nosuperword`) contain full results and their headers confirm the flags landed, so the numbers above stand. Never edit a script a background task is running.
+
+### Round 17 — CI `gate=mask`, run `46327303892` (sha `705cf67`), `arch=both stress=off grid=off`
+
+The first CI mask round that produced benchmarks. The earlier dispatch (`46327024919`) failed on both jobs with `No matching benchmarks` and an empty capture: `mask) CELLS='ShapeBench\.getHitHolderBare$'` had no wrapping group, and the shard split strips the class prefix and the group, so the regex became `ShapeBench\.(ShapeBench\.getHitHolderBare$)$`. Locally the gate runs `SHARDS=1`, so rounds 10–16 never hit it. Fixed at `705cf67`.
+
+`grid=off`, so there are no ratios — absolute ns on shared runners, comparable only across the two arches, and inflated by `SHARDS=4` against the desktop:
+
+| n | arm | x86 |
+| --: | --: | --: |
+| 5 | 8.93 | 7.93 |
+| 8 | 6.36 | 5.23 |
+| 13 | 9.37 | 7.66 |
+| 30 | 15.43 | 10.81 |
+| 50 | 19.39 | 15.37 |
+
+Arm is slower than x86 at every size on this cell, which matches arm's `MaxVectorSize=16` against x86's 64 — the mask loop has nothing wide to do on arm. Both bars are tight (±0.02–0.11), so the ordering is sound even though the absolutes are not quotable.
+
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:
