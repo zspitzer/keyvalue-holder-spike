@@ -42,7 +42,12 @@ public final class KeyValueArrHashed {
 	 * absent-vs-present instead of probing twice. Nothing may put this into the pair arrays, and nothing
 	 * may hand it back to a caller: every map read unwraps it.
 	 */
-	static final Object SHARED_NULL = new Object();
+	static final Object SHARED_NULL = new Object() {
+		@Override
+		public boolean equals( Object obj ) { throw new AssertionError( "SHARED_NULL reached a caller" ); }
+		@Override
+		public int hashCode() { throw new AssertionError( "SHARED_NULL reached a caller" ); }
+	};
 
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
@@ -236,7 +241,7 @@ public final class KeyValueArrHashed {
 		for ( int spin = 0; spin < 64; spin++ ) {
 			x = h;
 			if ( x.map != null ) return mapRead( x.map, key );
-			int e = x.epoch;
+			int e = (int) EPOCH.getAcquire( x );
 			if ( ( e & 1 ) != 0 ) {
 				Thread.onSpinWait();
 				continue;
@@ -271,7 +276,7 @@ public final class KeyValueArrHashed {
 		for ( int spin = 0; spin < 64; spin++ ) {
 			x = h;
 			if ( x.map != null ) return positionIn( x.map, index );
-			int e = x.epoch;
+			int e = (int) EPOCH.getAcquire( x );
 			if ( ( e & 1 ) != 0 ) {
 				Thread.onSpinWait();
 				continue;
@@ -301,7 +306,7 @@ public final class KeyValueArrHashed {
 		for ( int spin = 0; spin < 64; spin++ ) {
 			x = h;
 			if ( x.map != null ) return positionKeyIn( x.map, index );
-			int e = x.epoch;
+			int e = (int) EPOCH.getAcquire( x );
 			if ( ( e & 1 ) != 0 ) {
 				Thread.onSpinWait();
 				continue;
@@ -334,7 +339,7 @@ public final class KeyValueArrHashed {
 		for ( int spin = 0; spin < 64; spin++ ) {
 			x = h;
 			if ( x.map != null ) return pairIn( x.map, index, out );
-			int e = x.epoch;
+			int e = (int) EPOCH.getAcquire( x );
 			if ( ( e & 1 ) != 0 ) {
 				Thread.onSpinWait();
 				continue;
@@ -371,7 +376,7 @@ public final class KeyValueArrHashed {
 		for ( int spin = 0; spin < 64; spin++ ) {
 			x = h;
 			if ( x.map != null ) return keysFromMap( x.map );
-			int e = x.epoch;
+			int e = (int) EPOCH.getAcquire( x );
 			if ( ( e & 1 ) != 0 ) {
 				Thread.onSpinWait();
 				continue;
