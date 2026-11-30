@@ -46,6 +46,8 @@ JVM_FLAGS="${JMH_FLAGS:-} ${KNOBS:-}"
 case "$ARM" in
 	smoke)   F=1; WI=2; I=3; W=300ms; R=300ms ;;
 	gate)    F="${F:-3}"; WI="${WI:-3}"; I="${I:-8}"; W="${W:-500ms}"; R="${R:-500ms}" ;;
+	# the baseline arm copies an accepted capture into the baseline file and runs no JMH
+	baseline) OUT_COPY=1 ;;
 	*) echo "unknown arm '$ARM' (smoke|gate|baseline)" >&2; exit 1 ;;
 esac
 
@@ -67,7 +69,7 @@ case "$GATE" in
 	converted) CELLS='ShapeBench\.(getHitHolderConverted|getHitHmSync|getHitLhmSync|getMissHolderConverted|getMissHmSync|getMissLhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	# The delete baseline c3 is proposed against. Every arm deletes a present key and re-adds it, so the occupancy
 	# stays fixed and the shift cost is what moves between two captures of the same cell.
-	delete)  CELLS='ShapeBench\.delete(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50 ;;
+	delete)  CELLS='ShapeBench\.delete(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,18,22,26,30,50,100 ;;
 
 	# c5's target: the read on a scope with nothing in it. `size` is irrelevant here - the read targets are
 	# trial-scoped and never written - so one sweep point is enough and keeps the leg short.
@@ -95,6 +97,7 @@ TAG="${TAG_SRC:-$GATE-$ARM}"
 CAPTURE="$OUT/$TAG.txt"
 {
 	echo "# ci/gate.sh arm=$ARM gate=$GATE"
+	echo "# round=${ROUND:-<unset>}"
 	echo "# host=$(uname -m) nproc=$(nproc 2>/dev/null || echo '?')"
 	echo "# java=$(java -version 2>&1 | head -1)"
 	echo "# cpu=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | tr -s ' ' || echo '?')"
