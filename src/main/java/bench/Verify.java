@@ -23,6 +23,7 @@ public final class Verify {
 		check( "delete then re-add lands at the tail", Verify::reAddTailOrder );
 		check( "positional pair reads match a delete", Verify::pairReads );
 		check( "iterator walk keeps order and reuses one Entry", Verify::iteratorWalk );
+		check( "firstKey/lastKey/keyIterator/valueIterator/clear agree live and converted", Verify::firstLastClearAndKeyWalk );
 		check( "conversion keeps order and the map view", Verify::conversion );
 		check( "a converted holder reads a present null without probing twice", Verify::convertedNullReads );
 		check( "reset clears bound state and keeps the arrays", Verify::resetClearsPublished );
@@ -81,7 +82,7 @@ public final class Verify {
 		a.bind();
 		a.setPutBlind( true );
 		a.setEL( new Key( "k2" ), 2 );
-		if ( !a.isBound() ) throw new AssertionError( "lost published state" );
+		if ( !a.isSynced() ) throw new AssertionError( "lost published state" );
 		eq( a.size(), 2, "size after a blind write to a published holder" );
 		eq( a.get( new Key( "k1" ) ), 1, "k1 after the fallback" );
 		eq( a.get( new Key( "k2" ) ), 2, "k2 after the fallback" );
@@ -327,7 +328,7 @@ public final class Verify {
 		KeyValueArrHashed a = build( true, 13 );
 		int capacity = a.capacity();
 		a.reset();
-		if ( a.isBound() ) throw new AssertionError( "published still set after reset" );
+		if ( a.isSynced() ) throw new AssertionError( "published still set after reset" );
 		if ( a.isConverted() ) throw new AssertionError( "converted holder survived reset" );
 		eq( a.size(), 0, "size after reset" );
 		// reset clears in place: the pool hands back the arrays it already owns
@@ -436,6 +437,63 @@ public final class Verify {
 		}
 		if ( !order.toString().equals( want.toString() ) ) throw new AssertionError( "walk order: " + order + " != " + want );
 		if ( it.hasNext() ) throw new AssertionError( "iterator still has a step after the walk" );
+	}
+
+	/**
+	 * The accessors the shipped backend exposes but the spike never measured: {@code firstKey}, {@code lastKey},
+	 * {@code keyIterator}, {@code valueIterator}, {@code clear} and {@code sync}. Each has a live arm and a
+	 * converted arm, and both must agree - the converted arm walks the map, the live arm walks the pairs.
+	 */
+	private static void firstLastClearAndKeyWalk() {
+		KeyValueArrHashed live = build( true, 13 );
+		live.remove( new Key( "k2" ) );
+		eq( live.firstKey().key(), "k1", "firstKey on a live holder" );
+		eq( live.lastKey().key(), "k13", "lastKey on a live holder" );
+		StringBuilder order = new StringBuilder();
+		int seen = 0;
+		for ( java.util.Iterator<Key> it = live.keyIterator(); it.hasNext(); ) {
+			order.append( it.next().key() ).append( " " );
+			seen++;
+		}
+		if ( seen != 12 ) throw new AssertionError( "keyIterator walked " + seen + " keys, expected 12" );
+		if ( !order.toString().equals( "k1 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 " ) ) throw new AssertionError( "key order: " + order );
+		order.setLength( 0 );
+		seen = 0;
+		for ( java.util.Iterator<Object> it = live.valueIterator(); it.hasNext(); ) {
+			order.append( it.next() ).append( " " );
+			seen++;
+		}
+		if ( seen != 12 ) throw new AssertionError( "valueIterator walked " + seen + " values, expected 12" );
+		if ( !order.toString().equals( "1 3 4 5 6 7 8 9 10 11 12 13 " ) ) throw new AssertionError( "value order: " + order );
+
+		KeyValueArrHashed conv = build( false, 5 );
+		conv.convert( true );
+		if ( !conv.isConverted() ) throw new AssertionError( "convert did not publish a map" );
+		eq( conv.firstKey().key(), "k1", "firstKey on a converted holder" );
+		eq( conv.lastKey().key(), "k5", "lastKey on a converted holder" );
+		order.setLength( 0 );
+		seen = 0;
+		for ( java.util.Iterator<Key> it = conv.keyIterator(); it.hasNext(); ) {
+			order.append( it.next().key() ).append( " " );
+			seen++;
+		}
+		if ( seen != 5 ) throw new AssertionError( "converted keyIterator walked " + seen + " keys, expected 5" );
+		if ( !order.toString().equals( "k1 k2 k3 k4 k5 " ) ) throw new AssertionError( "converted key order: " + order );
+		if ( conv.syncType() != 0 || conv.ordered() ) throw new AssertionError( "placeholder accessors answered non-trivially" );
+
+		if ( conv.sync() ) throw new AssertionError( "sync() bound a converted holder" );
+		KeyValueArrHashed unbound = new KeyValueArrHashed( 4 );
+		if ( !unbound.sync() ) throw new AssertionError( "sync() refused an unbound holder" );
+		if ( !unbound.isSynced() ) throw new AssertionError( "sync() did not bind" );
+
+		live.clear();
+		if ( live.size() != 0 ) throw new AssertionError( "clear left " + live.size() + " pairs" );
+		if ( live.firstKey() != null || live.lastKey() != null ) throw new AssertionError( "clear did not empty the position reads" );
+		if ( live.keyIterator().hasNext() || live.valueIterator().hasNext() ) throw new AssertionError( "clear left something to walk" );
+		conv.clear();
+		if ( !conv.isConverted() ) throw new AssertionError( "clear dropped the converted holder" );
+		if ( conv.size() != 0 ) throw new AssertionError( "clear left " + conv.size() + " map entries" );
+		if ( conv.firstKey() != null ) throw new AssertionError( "clear did not empty the converted walk" );
 	}
 
 	/**
