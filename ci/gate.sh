@@ -58,11 +58,29 @@ esac
 case "$GATE" in
 	stride2) CELLS='ShapeBench\.(getHitHolderBare|getHitHolderSameInstance|getHitStride2Distinct|getHitStride2Same|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
 	mask)    CELLS='ShapeBench\.(getHitHolderBare)$'; SWEEP=5,8,13,30,50 ;;
-	overwrite) CELLS='ShapeBench\.(putOverwriteHolderBound|putOverwriteHolderBare)$'; SWEEP=5,8,13,30,50 ;;
-	miss)    CELLS='ShapeBench\.(getMissHolderBare|getMissHolderBound|getMissStride2)$'; SWEEP=5,8,13,30,50 ;;
+	# Full seven-column grid, one operation per cell. `Chm` is MapArr's Shape.CHM - the only column with no wrapper.
+	overwrite) CELLS='ShapeBench\.putOverwrite(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync|Chm)$'; SWEEP=5,8,13,30,50 ;;
+	miss)    CELLS='ShapeBench\.getMiss(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync|Chm)$'; SWEEP=5,8,13,30,50 ;;
 	# n=100 is the first size past matchMask's 64-slot window, so it is the only sweep point that prices the
 	# mask's tail loop. r26-r28 (5..50) never measured that cost.
-	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,30,50,100 ;;
+	shape)   CELLS='ShapeBench\.getHit(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync|Chm)$'; SWEEP=5,8,13,30,50,100 ;;
+	# Population: build a target from nothing, then fill it with n entries. One build per invocation, so the ns
+	# is the whole construction. The lazy and refill legs are separate legs because they answer different
+	# questions: the lazy pair asks what presizing is worth, the refill pair asks whether pooling a scope pays.
+	populate)     CELLS='PopulateBench\.populate(HolderBare|HolderBound|Hm|HmSync|Lhm|LhmSync|Chm)$'; SWEEP=5,8,13,30,50,100 ;;
+	populateLazy) CELLS='PopulateBench\.populateLazy(HolderBare|Hm)$'; SWEEP=5,8,13,30,50,100 ;;
+	# Phase 9: fill a target the caller has sized to fit. Every column here is presized by the quantity the fill
+	# knows, not by the read bench's `size + 16`, so `exact` is finally comparable with `Hm` in the same capture.
+	# `bulk` only earns a port if it beats `exactBlind`, and `templateCopy` is the only place the 20% / 38% / 2.2x
+	# claim gets stated against a presized map.
+	populatePresize) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderExactToggled|HolderEnsure|HolderBulk|TemplateCopy)$'; SWEEP=5,8,13,30,50,100 ;;
+	# The thesis leg: the two holder fills that could ship, beside the two presized maps phase 10 would replace.
+	# Same capture, so the holder-vs-map ratio survives a move between hosts - `populatePresize` cannot answer it,
+	# because it has no map columns.
+	populateThesis) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderBulk|Hm|Lhm)$'; SWEEP=5,8,13,30,50,100 ;;
+	# `refill` is a pooling question, not a prefill one. `refillHm` / `refillChm` are cost controls, not pooling
+	# claims: built at trial, emptied inside the op, so the delta against `populate` is the allocation.
+	refill)       CELLS='PopulateBench\.refill(HolderBare|Lhm|Hm|Chm)$'; SWEEP=5,8,13,30,50,100 ;;
 	# Bound-path mask-vs-scan A/B: hits and misses at n=100, where matchMask's 64-slot window runs out.
 	# LhmSync rides along as the control, and misses matter because a word-wise hash compare is exactly
 	# what makes a miss cheap at large n.
@@ -70,7 +88,7 @@ case "$GATE" in
 	converted) CELLS='ShapeBench\.(getHitHolderConverted|getHitHmSync|getHitLhmSync|getMissHolderConverted|getMissHmSync|getMissLhmSync)$'; SWEEP=5,8,13,30,50 ;;
 	# The delete baseline c3 is proposed against. Every arm deletes a present key and re-adds it, so the occupancy
 	# stays fixed and the shift cost is what moves between two captures of the same cell.
-	delete)  CELLS='ShapeBench\.delete(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync)$'; SWEEP=5,8,13,18,22,26,30,50,100 ;;
+	delete)  CELLS='ShapeBench\.delete(HolderBound|HolderBare|Hm|HmSync|Lhm|LhmSync|Chm)$'; SWEEP=5,8,13,18,22,26,30,50,100 ;;
 
 	# c5's target: the read on a scope with nothing in it. `size` is irrelevant here - the read targets are
 	# trial-scoped and never written - so one sweep point is enough and keeps the leg short.
@@ -81,7 +99,7 @@ case "$GATE" in
 	# the allocation again. Keys are trial-scoped and the holder is never written, so `size` sweeps the occupancy
 	# the walk actually sees.
 	keys)    CELLS='ScanBench\.(keysBound|keysDstBound|keysDstTooSmall|keysEmptyBound|keysEmptyBare)$'; SWEEP=13,30,50 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys)" >&2; exit 1 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|refill)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then

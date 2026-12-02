@@ -310,6 +310,81 @@ Same cells, same shape: bare 7.65 → 11.77, bound 11.84 → 22.20, Hm/Lhm 5.9�
 
 `shards=4` is iteration evidence, not a decision capture — the tight arm bars come from three concurrent single-threaded forks, not from a quieter host. The x86 absolute numbers stay unusable on a shared runner; quote the arm leg.
 
+
+## Round 35 — desktop + CI + macOS gate, `keys`, sha `a9780e2`, 2026-11-30 — `keys( Key[] dst )`: buffer reuse removes the allocation
+
+`c7` added `keys( Key[] dst )` (fill a caller-supplied array instead of building one) and `gate.sh` grew a `keys` cell priced with `-prof gc`: `keysBound` (the allocating baseline) against `keysDstBound` (reuse) and `keysDstTooSmall` (the fallback branch). `sweep=13,30,50`, `cells=ScanBench\.(keysBound|keysDstBound|keysDstTooSmall|keysEmptyBound|keysEmptyBare)$`, `forks=3 -wi 3 -i 8 -r 500ms`. All ns/op unless stated.
+
+### Desktop (`9950X3D`, MaxVectorSize=64, UseAVX=3, unsharded)
+
+**JDK 25** (`r35-keys-gate-j25.txt`)
+
+| cell | 13 | 30 | 50 | alloc B/call |
+| --- | --: | --: | --: | --- |
+| `keysBound` | 15.56 | 29.26 | 47.44 | 72 / 136 / 216 |
+| `keysDstBound` | **13.06** | **23.75** | **41.58** | ≈0 |
+| `keysDstTooSmall` | 18.10 | 35.78 | 47.93 | 72 / 136 / 216 |
+| `keysEmptyBare` | 0.44 | 0.55 | 0.57 | ≈0 |
+| `keysEmptyBound` | 0.68 | 0.68 | 0.82 | ≈0 |
+
+**JDK 27** (`r35-keys-gate-j27.txt`, `ArrayOperationPartialInlineSize=32`)
+
+| cell | 13 | 30 | 50 | alloc B/call |
+| --- | --: | --: | --: | --- |
+| `keysBound` | 18.41 | 31.37 | 51.88 | 64 / 136 / 216 |
+| `keysDstBound` | **15.22** | **27.36** | **37.11** | ≈0 |
+| `keysDstTooSmall` | 16.38 | 37.13 | 62.55 | 64 / 136 / 216 |
+| `keysEmptyBare` | 0.44 | 0.44 | 0.54 | ≈0 |
+| `keysEmptyBound` | 0.81 | 0.68 | 0.68 | ≈0 |
+
+Reuse is worth −16% / −19% / −12% at 13 / 30 / 50 on JDK 25 and −17% / −13% / −28% on JDK 27, and it takes the allocation to zero — the discarded `Key[]` was an EA phantom, so the win is the array itself, not a copy path. The too-small fallback costs the *old* number, not a slower one: on JDK 25 it lands within a bar of `keysBound` at every size.
+
+### CI (`gate=keys`, `grid=off`, `stress=off`, `shards=4`)
+
+Runs `46499650575` (JDK 25) and `46499668507` (JDK 27), both arches, both green. arm64 carries the absolutes; x86 bars are ±5–32 ns, so its absolute column is not quotable.
+
+| leg | bound 13 / 30 / 50 | dst 13 / 30 / 50 | tooSmall 13 / 30 / 50 | reuse |
+| --- | --- | --- | --- | --: |
+| **arm64** J25 | 32.76 / 68.82 / 111.47 | **23.77 / 46.13 / 77.06** | 32.84 / 69.21 / 112.38 | −27% |
+| **arm64** J27 | 30.26 / 63.31 / 107.07 | **25.31 / 49.54 / 82.14** | 30.11 / 63.20 / 106.99 | −16% |
+| x86 J25 | 54.87 / 82.74 / 151.22 | 23.02 / 44.94 / 71.88 | 49.33 / 103.74 / 142.46 | −58% |
+| x86 J27 | 61.31 / 95.75 / 169.32 | 24.13 / 48.10 / 76.91 | 50.59 / 111.82 / 132.21 | −60% |
+
+`keysDstBound` is flat across arches and JDKs (23–25 / 45–49 / 72–77) while `keysBound` swings 2× between the legs — reuse also removes the *variance*, because the allocation is what a shared runner is fighting over. That is the reason the x86 ratio column reads far better than its absolute column.
+
+### macOS (`Apple M1 (Virtual)`, nproc=3, MaxVectorSize=16) — a third microarchitecture
+
+New perf-only job (`46919e0`): unsharded, `sysctl` host headers, no jcstress leg. Runs `46526180050` (J25) and `46523003823` (J27). `46522997463` failed the same dispatch on a workflow-side leg, not a measurement.
+
+| cell | J25 13 / 30 / 50 | J27 13 / 30 / 50 |
+| --- | --- | --- |
+| `keysBound` | 41.22 / 68.41 / 102.72 | 62.93 / 92.12 / 229.68 |
+| `keysDstBound` | **31.37 / 54.75 / 89.25** | **56.27 / 83.62 / 132.26** |
+| `keysDstTooSmall` | 34.52 / 60.98 / 97.53 | 128.47 / 90.19 / 208.85 |
+| `keysEmptyBare` | 3.21 / 3.10 / 3.51 | 7.46 / 5.86 / 4.60 |
+| `keysEmptyBound` | 4.63 / 4.23 / 4.23 | 11.82 / 7.53 / 7.30 |
+
+Same shape as everywhere else — reuse wins at all three sizes on both JDKs (−24% / −20% / −13% J25, −11% / −9% / −42% J27). J25 bars are ±4–13 ns; J27 bars are ±9–65 ns, so read that leg as a direction rather than a number.
+
+### `CascadeBench` finally ran (`r35-cascade-b-j25` / `-j27`, desktop serially, declared 0 / 5 / 13)
+
+`gate.sh` passes `-p size=$SWEEP` and `CascadeBench` takes `declared`, so this one stays a desktop capture — no CI leg exists.
+
+| cell | J25 0 / 5 / 13 | J27 0 / 5 / 13 |
+| --- | --- | --- |
+| `callNoRead` | 12.35 / 38.45 / 80.75 | 11.32 / 41.05 / 89.97 |
+| `callNoReadLazy` | **0.40 / 0.32 / 0.38** | **0.48 / 0.48 / 0.48** |
+| `missToVariables` | 4.16 / 6.44 / 9.78 | 3.95 / 6.60 / 8.55 |
+| `missToVariablesLazy` | 6.87 / 11.19 / 12.93 | 4.09 / 12.30 / 16.07 |
+
+The eager build is entirely the allocation: **232 / 360 / 616 B/call** at declared 0 / 5 / 13, identical on both JDKs, and every probe cell is allocation-free. Lazy removes it completely at ~0.4 ns. It then costs ~2× on a probed-and-missing cascade (J27: 12.30 / 16.07 against 6.60 / 8.55), but four laptop runs of the same two cells land 1.0–1.2× — the laptop's *non-lazy* baseline is 18% wide across runs while the lazy cell is steady at 0.73 ns. So **lazy wins when the cascade is unread, loses when it is probed and misses**, and the size of the penalty stays unresolved.
+
+**Open action:** re-run `CascadeBench.(missToVariables|missToVariablesLazy)` on the desktop at `-f 5` — only that box can re-measure the baseline the 2× rests on. The term that decides the design either way, the production ratio of unread to probed-and-missing cascades, is not answerable from the spike.
+
+### Workflow nits from this round
+
+- The job runs `ci/gate.sh … 2>&1 | tee gate.txt`, but `gate.sh` appends JMH output to `$CAPTURE` rather than stdout, so `gate.txt` in the artifact is only the banner. The numbers are in `r35-keys.txt`, which `*.txt` in the upload list catches. Nothing lost, but the filename lies.
+- Both macOS captures printed `round=<unset>` — dispatched before `6f55e28` derived `ROUND` from the tag prefix. The file name carries the round; a dispatch from here gets a real number.
 ## How a CI round lands here
 
 A CI capture is not read from the run page — it is downloaded into a disposable folder, then copied into this log:

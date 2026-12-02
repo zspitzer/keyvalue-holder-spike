@@ -42,6 +42,7 @@ public final class Verify {
 		check( "a key is absent only once, so append-at-n cannot be a benchmark cell", Verify::appendKeyIsAbsent );
 		check( "the n-series probe hits at every n it sweeps", Verify::nSeriesProbeHits );
 		check( "a full 64-entry holder hits slot 63 and misses past it", Verify::full64Holder );
+		check( "a bulk fill agrees with put on key set, order and capacity", Verify::bulkMatchesPut );
 		check( "a reset 64-slot holder misses every key, stale data aside", Verify::reset64MissesAll );
 		check( "all three unpublished read shapes agree, including past slot 64", Verify::unboundReadShapesAgree );
 		check( "keys( dst ) reuses, terminates, and agrees with keys()", Verify::keysDstReusesAndTerminates );
@@ -100,6 +101,34 @@ public final class Verify {
 		a.putBlind( new Key( "dupe" ), "second" );
 		if ( a.size() != 2 ) throw new AssertionError( "expected the documented over-count, got size " + a.size() );
 		eq( a.get( dup ), "first", "get answers the first slot" );
+	}
+
+
+	/**
+	 * The contract {@code PopulateBench}'s bulk arm relies on: exact capacity, distinct keys, unbound. Order is what
+	 * {@code getE(int)} depends on, and capacity is what "no grow" means - a bulk fill that resized is not the
+	 * primitive being priced.
+	 */
+	private static void bulkMatchesPut() {
+		for ( int n: new int[] { 1, 5, 13, 30, 50, 100 } ) {
+			Key[] keys = new Key[ n ];
+			for ( int i = 0; i < n; i++ ) keys[ i ] = new Key( "k" + ( i + 1 ) );
+
+			KeyValueArrHashed filled = new KeyValueArrHashed( n );
+			for ( int i = 0; i < n; i++ ) filled.put( keys[ i ], i + 1 );
+
+			KeyValueArrHashed bulk = new KeyValueArrHashed( n );
+			bulk.putBlindBulk( keys, n, null );
+			for ( int i = 0; i < n; i++ ) bulk.setValueAt( i, i + 1 );
+
+			eq( bulk.size(), n, "bulk size at " + n );
+			if ( bulk.capacity() != filled.capacity() )
+				throw new AssertionError( "bulk fill resized at " + n + ": " + bulk.capacity() + " vs " + filled.capacity() );
+			for ( int i = 0; i < n; i++ ) {
+				eq( bulk.getAtKey( i ), filled.getAtKey( i ), "key at " + i + " at " + n );
+				eq( bulk.get( keys[ i ] ), i + 1, "get k" + ( i + 1 ) + " at " + n );
+			}
+		}
 	}
 
 	private static void check( String name, Runnable r ) {

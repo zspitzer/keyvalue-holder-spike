@@ -1,0 +1,190 @@
+# Read a JMH gate capture and emit the shape matrix: one CSV row per measurement, plus compact
+# markdown tables. Same program, two modes - CI prints the tables into the step summary, and the
+# local report generator consumes the CSV.
+#
+#   awk -v label=arm64 -f ci/matrix.awk r30-shape.txt                 # csv + markdown
+#   awk -v label=arm64 -v mode=csv -f ci/matrix.awk r30-shape.txt     # CSV only
+#   awk -v label=arm64 -v mode=md -v ratios=1 -f ci/matrix.awk r30-shape.txt
+#
+# Why ratios are opt-in rather than the default: on a shared 4-core runner an absolute ns/op moves
+# 10-20% between runs, which is bigger than most of the gaps this grid exists to resolve. Two cells
+# from the SAME capture cancel the host's systematic error, so a ratio is the only CI-quotable
+# number (see the sharding note in GATE-MEASUREMENTS.md). A desktop capture needs no ratios - its
+# absolutes are the point - so the flag stays off there.
+#
+# Rounding: ns at one decimal, alloc as integers, ratios at two. The second decimal on an ns score
+# is decoration (4.32 vs 4.3 carries no information); the second decimal on a ratio IS the decision
+# (0.97x vs 1.03x is the crossover). A cell whose error bar is >= 5% of its score gets a marker
+# rather than a silently precise number, so a harness-sized n=5 row cannot be read as a win.
+#
+# Portability: mawk-safe - no asort(), no gensub(). The sweep order comes from the capture header
+# rather than from the parsed rows, so a capture that ran a subset of sizes still prints in the
+# canonical order.
+#
+# Column order is the matrix's, not the capture's: an arm with no row prints '-' instead of
+# vanishing, so a missing column is a visible hole rather than a narrower table nobody notices.
+
+BEGIN {
+	# Method suffix, in the order the columns print, and the label each one prints as.
+	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderEnsure HolderBulk TemplateCopy", suffix, " " )
+	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled ensure bulk templateCopy", lab, " " )
+	ntab   = split( "getHit getMiss putOverwrite delete populate populateLazy refill", tables, " " )
+	leg    = label      # arm64 / x86 / mac / desktop - the caller knows, the capture does not
+	mode   = mode       # csv | md, default both
+	ratios = ratios     # "1" also prints a ratio block against the shipped shapes
+}
+
+# The capture's self-describing banner. A figure without these is a trap: a MaxVectorSize cap or a
+# SuperWord A/B changes what the numbers MEAN.
+/^[ \t]*# round=/        { round = substr( $0, index( $0, "=" ) + 1 ); next }
+/^[ \t]*# java=/         { jdk = substr( $0, index( $0, "=" ) + 1 )
+                           # 'openjdk version "25.0.5.1"' -> '25'
+                           sub( /^.*version[ \t]*"/, "", jdk ); sub( /".*/, "", jdk )
+                           split( jdk, j, "." ); jdk = j[ 1 ]; next }
+/^[ \t]*# host=/         { host = substr( $0, index( $0, "=" ) + 1 ); next }
+/^[ \t]*# vector_flags=/ { vector = substr( $0, index( $0, "=" ) + 1 ); gsub( /[ \t]+$/, "", vector ); next }
+/^[ \t]*# sweep=/        { nsweep = split( substr( $0, index( $0, "=" ) + 1 ), sizes, "," ); next }
+/^[ \t]*# shards=/       { shards = substr( $0, index( $0, "=" ) + 1 ); next }
+/^[ \t]*# forks=/        { forkline = substr( $0, index( $0, "=" ) + 1 ); next }
+
+# ---- the tail summary table ----
+#   ShapeBench.getHitHolderBound  13  avgt  24   8.85 ±  0.03  ns/op
+# Only the final table is parsed: the per-fork Result blocks carry no parameter value, so a cell's
+# size would have to be reconstructed from the preceding "# Parameters:" header. The tail table
+# keeps the param on the same line as the score.
+# java on Windows writes CRLF; the tee'd banner is LF. Normalise before any field comparison, or every
+# tail row silently fails `$NF == "ns/op"` and the whole capture parses as empty.
+{ sub( /\r$/, "", $0 ) }
+
+/^[A-Za-z]+\.[A-Za-z]+/ && $NF == "ns/op" {
+	split( $1, nm, "." )
+	arm = armOf( nm[ 2 ] )
+	if ( arm == 0 ) next
+	if ( $5 + 0 <= 0 ) next
+	k = tableOf( nm[ 2 ] ) SUBSEP arm SUBSEP ( $2 + 0 )
+	s[ k ] = $5 + 0
+	b[ k ] = ( $6 == "±" ? $7 + 0 : 0 )
+}
+
+# Allocation is deliberately not reported here. `-prof gc` stays off the grid leg, so every grid
+# ratio is a time-only verdict; allocation is captured per-gate (`gate keys`, `gate delete`) and read
+# by hand, because switching the profiler on changes the measured shape. Adding an alloc_B column
+# would mean adding the profiler first, and then every old capture stops being comparable.
+
+END {
+	if ( length( s ) == 0 ) {
+		print "ERROR: no matrix rows parsed - the filter matched nothing, which produces an empty capture."
+		exit 1
+	}
+
+	# Older captures carry no `# round=` line; say so rather than printing an empty field.
+	if ( round == "" ) round = "<unset>"
+
+	# ---- CSV: raw precision, one row per measurement ----
+	if ( mode != "md" ) {
+		print "round,leg,jdk,host,vector,n,table,arm,score,bar,ops_per_inv"
+		for ( t = 1; t <= ntab; t++ )
+			for ( a = 1; a <= narm; a++ )
+				for ( i = 1; i <= nsweep; i++ ) {
+					k = tables[ t ] SUBSEP a SUBSEP sizes[ i ]
+					if ( !( k in s ) ) continue
+					printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d\n",
+						round, leg, jdk, host, vector, sizes[ i ], tables[ t ], lab[ a ], s[ k ], b[ k ], 1
+				}
+	}
+	# ---- markdown ----
+	if ( mode != "csv" ) {
+		printf "### shape matrix - %s (JDK %s, %s, `%s`)\n\n", leg, jdk, host, vector
+		printf "round `%s` · sweep %s · %s · shards %s · 1 op per invocation\n\n",
+			round, sweepList(), forkline, shards
+		print "ns/op at 1 decimal · `*` = error bar >= 5% of the score, so that row is directional · `-` = no cell"
+		print ""
+		for ( t = 1; t <= ntab; t++ ) {
+			if ( t > 1 ) printf "\n### %s\n\n", tables[ t ]
+			print head()
+			for ( i = 1; i <= nsweep; i++ ) {
+				line = sizes[ i ]
+				for ( a = 1; a <= narm; a++ ) line = line " | " fmt( tables[ t ], a, sizes[ i ] )
+				print "|" line " |"
+			}
+
+			# A column is only missing in *this* table, so the note names the table it belongs to.
+			gone = ""
+			for ( a = 1; a <= narm; a++ ) if ( ( tables[ t ] SUBSEP a ) in holes )
+				gone = gone ( gone ? ", " : "" ) holes[ tables[ t ] SUBSEP a ]
+			if ( gone != "" ) printf "\n> no rows in this capture for: %s\n", gone
+		}
+		if ( ratios == "1" ) ratioTables()
+	}
+}
+
+# ---- helpers ----
+
+# getHitHolderBare -> 1, putOverwriteLhmSync -> 4, deleteChm -> 7. Anything else (the converted
+# arm, the stride-2 cells, the same-instance cells) maps to 0 and is skipped, so adding a cell to
+# ShapeBench or PopulateBench never silently lands in these tables.
+function armOf( name,   i, tail ) {
+	tail = name
+	sub( /^(getHit|getMiss|putOverwrite|delete|populateLazy|populate|refill)/, "", tail )
+	for ( i = 1; i <= narm; i++ ) if ( suffix[ i ] == tail ) return i
+	return 0
+}
+
+# The table a method belongs to, taken off the same prefix armOf() strips: getHit, getMiss,
+# putOverwrite, delete. Keying by table rather than by method is what lets one capture holding two
+# tables print as two tables.
+function tableOf( name ) {
+	if ( match( name, /^(getHit|getMiss|putOverwrite|delete|populateLazy|populate|refill)/ ) ) return substr( name, RSTART, RLENGTH )
+	return ""
+}
+
+# One decimal, plus the bar-vs-score marker: a delta smaller than its own bar is not a result, so
+# the row says as much instead of printing a precise-looking number beside it.
+function fmt( t, a, n,   k, v ) {
+	k = t SUBSEP a SUBSEP n
+	if ( !( k in s ) ) {
+		holes[ t SUBSEP a ] = lab[ a ]
+		return "-"
+	}
+	v = s[ k ]
+	if ( b[ k ] > 0 && b[ k ] / v >= 0.05 ) return sprintf( "%.1f*", v )
+	return sprintf( "%.1f", v )
+}
+
+# Built from lab[] so the header cannot drift from the column list.
+# Built from lab[] so the header cannot drift from the column list.
+function head(   i, h, sp ) {
+	h = "| n"; sp = "| --:"
+	for ( i = 1; i <= narm; i++ ) { h = h " | " lab[ i ]; sp = sp " | --:" }
+	return h " |\n" sp " |"
+}
+
+function sweepList(   i, out ) {
+	out = ""
+	for ( i = 1; i <= nsweep; i++ ) out = out ( i > 1 ? "," : "" ) sizes[ i ]
+	return out
+}
+
+# Ratios against the two shapes a scope actually has to use today: synchronizedMap(HashMap) is what
+# `local` binds into, synchronizedMap(LinkedHashMap) is what `arguments` binds into. Both holder
+# columns are shown because the whole claim is publication cost, which is the gap between them.
+function ratioTables(   t, i, k, den, line, d ) {
+	print ""
+	print "### ratio vs the shipped shapes (same capture, so the host cancels out)"
+	print ""
+	print "lower than 1.00x means the holder is faster. Two decimals on purpose: that digit is the decision."
+	print ""
+	for ( t = 1; t <= ntab; t++ ) {
+		printf "\n| %s | bare/HmSync | bound/HmSync | bound/LhmSync |\n", tables[ t ]
+		printf "| --: | --: | --: | --: |\n"
+		for ( i = 1; i <= nsweep; i++ ) {
+			line = sizes[ i ]
+			for ( d = 1; d <= 3; d++ ) {
+				den = s[ tables[ t ] SUBSEP ( d == 3 ? 6 : 4 ) SUBSEP sizes[ i ] ]
+				k   = tables[ t ] SUBSEP ( d == 1 ? 1 : 2 ) SUBSEP sizes[ i ]
+				line = line " | " ( ( den > 0 && k in s ) ? sprintf( "%.2f", s[ k ] / den ) : "-" )
+			}
+			print "|" line " |"
+		}
+	}
+}

@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import org.openjdk.jmh.annotations.Benchmark;
@@ -38,8 +39,8 @@ import org.openjdk.jmh.annotations.Warmup;
  *       things.</li>
  * </ul>
  *
- * <p>Read it as three tables: {@code getHit}, {@code getMiss}, {@code putOverwrite}. Every number is ns per operation,
- * one operation per invocation.</p>
+ * <p>Read it as four tables: {@code getHit}, {@code getMiss}, {@code putOverwrite}, {@code delete}. Every number is ns
+ * per operation, one operation per invocation.</p>
  *
  * <p><b>There is no {@code putAppend} table, deliberately.</b> A steady-state append at a fixed {@code n} cannot be
  * measured from a {@code Level.Trial} key pool: the pool wraps after {@code size} operations and the cell becomes a
@@ -74,6 +75,12 @@ public class ShapeBench {
 	Map<Key, Object> hmSync;
 	Map<Key, Object> lhm;
 	Map<Key, Object> lhmSync;
+	/**
+	 * The concurrent arm, which is {@code MapArr}'s {@code Shape.CHM} ({@code MapFactory.getConcurrentMap()} in
+	 * production). It rides here unwrapped, exactly as {@code MapArr.bind} leaves it - a concurrent map needs no
+	 * {@code synchronizedMap} wrapper, so this is the only column never measured behind a monitor.
+	 */
+	Map<Key, Object> chm;
 
 	// ---- keys ----
 	// present/absent are FRESH instances carrying the same h64 as the stored key: the honest floor, because a
@@ -119,6 +126,10 @@ public class ShapeBench {
 			hm.put( k, i );
 			lhm.put( k, i );
 		}
+		// ConcurrentHashMap rejects null keys and values, so nothing here ever stores a null - the sentinel never
+		// collides, and a `get` on it is a single probe with no wrapper.
+		chm = new ConcurrentHashMap<Key, Object>( cap );
+		for ( int i = 0; i < size; i++ ) chm.put( new Key( "k" + i ), i );
 		hmSync = Collections.synchronizedMap( hm );
 		lhmSync = Collections.synchronizedMap( lhm );
 
@@ -197,6 +208,12 @@ public class ShapeBench {
 		return v == null ? SHARED_NULL : v;
 	}
 
+	@Benchmark
+	public Object getHitChm() {
+		Object v = chm.get( presentKey() );
+		return v == null ? SHARED_NULL : v;
+	}
+
 	// ---- get, miss ----
 
 	@Benchmark
@@ -239,6 +256,12 @@ public class ShapeBench {
 		return v == null ? SHARED_NULL : v;
 	}
 
+	@Benchmark
+	public Object getMissChm() {
+		Object v = chm.get( absentKey() );
+		return v == null ? SHARED_NULL : v;
+	}
+
 	// ---- put, overwrite (key already present: scan + store, never grows) ----
 
 	@Benchmark
@@ -269,6 +292,11 @@ public class ShapeBench {
 	@Benchmark
 	public void putOverwriteLhmSync() {
 		lhmSync.put( presentKey(), 1 );
+	}
+
+	@Benchmark
+	public void putOverwriteChm() {
+		chm.put( presentKey(), 1 );
 	}
 
 	// ---- delete ----
@@ -323,6 +351,14 @@ public class ShapeBench {
 		Key k = presentKey();
 		boolean removed = lhmSync.remove( k ) != null;
 		lhmSync.put( k, 1 );
+		return removed;
+	}
+
+	@Benchmark
+	public boolean deleteChm() {
+		Key k = presentKey();
+		boolean removed = chm.remove( k ) != null;
+		chm.put( k, 1 );
 		return removed;
 	}
 

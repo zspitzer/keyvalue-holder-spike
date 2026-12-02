@@ -510,6 +510,26 @@ public final class KeyValueArrHashed {
 		return false;
 	}
 
+	// SPIKE ONLY - phase 9's bulk arm: the fill a caller could do when it has proved the keys are distinct and has
+	// sized the holder to fit them. Nothing in Lucee calls it yet, and the contract below is the contract phase 10
+	// would have to honour - unbound, distinct keys, capacity >= count + n. No probe, no per-entry count publish.
+
+	void putBlindBulk( Key[] keys, int n, Object value ) {
+		Holder x = h;
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		int c = x.count;
+		for ( int i = 0; i < n; i++ ) {
+			int at = c + i;
+			Key key = keys[ i ];
+			hs[ at ] = key.h64();
+			d[ at * 2 ] = key;
+			d[ at * 2 + 1 ] = value;
+		}
+		x.count = c + n;
+		if ( h != x ) throw new IllegalStateException( "bulk fill landed on an abandoned holder" );
+	}
+
 
 	private boolean putBound( Key key, Object value, long targetHash ) {
 		lock();
