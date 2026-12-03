@@ -205,11 +205,20 @@ function prefillRatios(   t, i, k, den, line, a, arms, labs, any, na ) {
 	# exact, bulk, validatedScan, validatedTable, templateCopy, cursor - indexes into suffix[]/lab[].
 	na = split( "8 13 14 15 16 17", arms, " " )
 	for ( a = 1; a <= na; a++ ) labs[ a ] = lab[ arms[ a ] ]
+	# Same condition the per-table loop below applies: the block is only worth printing if some table
+	# has BOTH a presized-Hm denominator and a numerator arm. A `populate` capture has `Hm` rows and no
+	# fill arms, and the guard checking `Hm` alone printed this section's header and prose with no table
+	# under it - a heading promising a verdict the leg cannot give.
 	any = 0
 	for ( t = 1; t <= ntab; t++ ) {
 		if ( tables[ t ] != "populate" && tables[ t ] != "populateLazy" && tables[ t ] != "refill" ) continue
-		for ( i = 1; i <= nsweep; i++ )
-			if ( ( tables[ t ] SUBSEP 3 SUBSEP sizes[ i ] ) in s ) { any = 1; break }
+		for ( i = 1; i <= nsweep; i++ ) {
+			if ( !( ( tables[ t ] SUBSEP 3 SUBSEP sizes[ i ] ) in s ) ) continue
+			for ( a = 1; a <= na; a++ )
+				if ( ( tables[ t ] SUBSEP arms[ a ] SUBSEP sizes[ i ] ) in s ) { any = 1; break }
+			if ( any ) break
+		}
+		if ( any ) break
 	}
 	if ( !any ) return
 
