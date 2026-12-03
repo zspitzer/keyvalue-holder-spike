@@ -77,7 +77,10 @@ case "$GATE" in
 	# The thesis leg: the two holder fills that could ship, beside the two presized maps phase 10 would replace.
 	# Same capture, so the holder-vs-map ratio survives a move between hosts - `populatePresize` cannot answer it,
 	# because it has no map columns.
-	populateThesis) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderBulk|ValidatedScan|ValidatedTable|Hm|Lhm)$'; SWEEP=5,8,13,30,50,100 ;;
+	# `TemplateCopy` is here because it is the arm the thesis is stated against, and it exists nowhere else
+	# beside a map column: `populatePresize` has `templateCopy` and no map, this gate has the maps. Without
+	# it in the same capture, `bulk` vs `templateCopy` against a presized map cannot be computed at all.
+	populateThesis) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderBulk|ValidatedScan|ValidatedTable|TemplateCopy|Hm|Lhm)$'; SWEEP=5,8,13,30,50,100 ;;
 	# `refill` is a pooling question, not a prefill one. `refillHm` / `refillChm` are cost controls, not pooling
 	# claims: built at trial, emptied inside the op, so the delta against `populate` is the allocation.
 	refill)       CELLS='PopulateBench\.(refill(HolderBare|Lhm|Hm|Chm)|populateHolderCursor)$'; SWEEP=5,8,13,30,50,100 ;;
