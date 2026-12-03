@@ -73,14 +73,14 @@ case "$GATE" in
 	# knows, not by the read bench's `size + 16`, so `exact` is finally comparable with `Hm` in the same capture.
 	# `bulk` only earns a port if it beats `exactBlind`, and `templateCopy` is the only place the 20% / 38% / 2.2x
 	# claim gets stated against a presized map.
-	populatePresize) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderExactToggled|HolderEnsure|HolderBulk|TemplateCopy)$'; SWEEP=5,8,13,30,50,100 ;;
+	populatePresize) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderStripped|HolderExactToggled|HolderEnsure|HolderBulk|ValidatedScan|ValidatedTable|TemplateCopy)$'; SWEEP=5,8,13,30,50,100 ;;
 	# The thesis leg: the two holder fills that could ship, beside the two presized maps phase 10 would replace.
 	# Same capture, so the holder-vs-map ratio survives a move between hosts - `populatePresize` cannot answer it,
 	# because it has no map columns.
-	populateThesis) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderBulk|Hm|Lhm)$'; SWEEP=5,8,13,30,50,100 ;;
+	populateThesis) CELLS='PopulateBench\.populate(HolderExact|HolderExactBlind|HolderBulk|ValidatedScan|ValidatedTable|Hm|Lhm)$'; SWEEP=5,8,13,30,50,100 ;;
 	# `refill` is a pooling question, not a prefill one. `refillHm` / `refillChm` are cost controls, not pooling
 	# claims: built at trial, emptied inside the op, so the delta against `populate` is the allocation.
-	refill)       CELLS='PopulateBench\.refill(HolderBare|Lhm|Hm|Chm)$'; SWEEP=5,8,13,30,50,100 ;;
+	refill)       CELLS='PopulateBench\.(refill(HolderBare|Lhm|Hm|Chm)|populateHolderCursor)$'; SWEEP=5,8,13,30,50,100 ;;
 	# Bound-path mask-vs-scan A/B: hits and misses at n=100, where matchMask's 64-slot window runs out.
 	# LhmSync rides along as the control, and misses matter because a word-wise hash compare is exactly
 	# what makes a miss cheap at large n.

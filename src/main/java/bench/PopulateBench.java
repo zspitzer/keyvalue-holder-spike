@@ -61,6 +61,7 @@ public class PopulateBench {
 		for ( int i = 0; i < size; i++ ) keys[ i ] = new Key( "k" + i );
 	}
 
+
 	// ---- the holder ----
 
 	/** Construct and fill, never published. The shape during the call. */
@@ -111,6 +112,111 @@ public class PopulateBench {
 	}
 
 	/**
+	 * The same exact-presize fill through {@code putBlindStripped}: the guards off. This is the only leg that
+	 * separates "blind" from "guarded" - {@link #populateHolderExactBlind} is the guarded floor, and the delta
+	 * between the two is the map probe, the synced probe, the revalidate and the bounds check.
+	 */
+	@Benchmark
+	public Object populateHolderStripped() {
+		KeyValueArrHashed a = new KeyValueArrHashed( size );
+		for ( int i = 0; i < size; i++ ) a.putBlindStripped( keys[ i ], SHARED_VALUE );
+		return a;
+	}
+
+	/**
+	 * The cursor window plus the exact validator the caller can't prove it needs. The fill is Approach B -
+	 * {@code beginBulk} hands over the arrays, the loop never touches volatile {@code h} or {@code count},
+	 * {@code endBulk} publishes once - then the fill is checked in one pass instead of per entry:
+	 * a triangular hash scan for duplicates and a {@code 0L} scan for a short fill. {@code KeyImpl.createHash64}
+	 * clamps {@code 0L -> 1L}, so {@code 0L} is never a valid hash and the short-fill check cannot false-positive.
+	 */
+	@Benchmark
+	public Object populateValidatedScan() {
+		KeyValueArrHashed a = new KeyValueArrHashed( size );
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			hs[ i ] = k.h64();
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+		}
+		int dup = 0;
+		for ( int i = 1; i < size; i++ ) {
+			long h = hs[ i ];
+			if ( h == 0L ) dup |= 1;
+			for ( int j = 0; j < i; j++ ) if ( hs[ j ] == h ) dup |= 1;
+		}
+		a.endBulk( x, size );
+		// Keep the check from being eliminated: the keys are distinct, so this is always 0. What is being measured
+		// is the cost of the pass, not the cost of finding something.
+		sink = dup;
+		return a;
+	}
+
+	/**
+	 * The O(n) discriminator instead of the triangular scan: a slot-indexed first-seen table sized to
+	 * {@code highestOneBit(n) << 2}, one compare and one store per entry. Beside {@link #populateValidatedScan},
+	 * which is quadratic. This arm allocates an extra {@code long[]}, so its allocation row is the half that
+	 * decides whether it ships - the holder's own pair arrays are 904 B at n=50 and 1,704 B at n=100, and the
+	 * table is 128 B and 2,048 B respectively.
+	 */
+	@Benchmark
+	public Object populateValidatedTable() {
+		KeyValueArrHashed a = new KeyValueArrHashed( size );
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			hs[ i ] = k.h64();
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+		}
+		int mask = ( Integer.highestOneBit( size ) << 2 ) - 1;
+		long[] seen = new long[ mask + 1 ];
+		int dup = 0;
+		for ( int i = 0; i < size; i++ ) {
+			long h = hs[ i ];
+			int slot = (int) ( h & mask );
+			if ( seen[ slot ] == h ) dup |= 1;
+			seen[ slot ] = h;
+		}
+		a.endBulk( x, size );
+		// Storing the hash means a genuine 64-bit collision reads as a duplicate; a shipped version compares the
+		// key at that slot instead. What is measured here is the pass's cost, and the keys are distinct, so dup is 0.
+		sink = dup;
+		return a;
+	}
+
+
+	/**
+	 * The cursor on a {@code reset()}ed pooled holder - the shape {@code ArgumentImpl} takes on a pool hit. Beside
+	 * {@link #refillHolderBare}, which refills the same recycled target through ordinary {@code put}, so the delta
+	 * is the hoisting and nothing else. Should report 0 B/op.
+	 */
+	@Benchmark
+	public Object populateHolderCursor() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			hs[ i ] = k.h64();
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+		}
+		a.endBulk( x, size );
+		return a;
+	}
+
+	private int sink;
+
+
+	/**
 	 * The toggle as it ships: {@code setPutBlind( true )} once, then {@code setEL} per entry. The window is one-shot,
 	 * so only the first entry is blind and the rest take the scan. The point of the cell is to price that, not to
 	 * assume the toggle covers a fill.
@@ -146,6 +252,7 @@ public class PopulateBench {
 		a.putBlindBulk( keys, size, SHARED_VALUE );
 		return a;
 	}
+
 
 	/**
 	 * Copy the per-site template and fill values by slot index. Beside {@link #populateHm} and

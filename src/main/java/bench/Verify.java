@@ -43,6 +43,7 @@ public final class Verify {
 		check( "the n-series probe hits at every n it sweeps", Verify::nSeriesProbeHits );
 		check( "a full 64-entry holder hits slot 63 and misses past it", Verify::full64Holder );
 		check( "a bulk fill agrees with put on key set, order and capacity", Verify::bulkMatchesPut );
+		check( "a cursor fill agrees with put, and beginBulk refuses a published holder", Verify::cursorMatchesPut );
 		check( "a reset 64-slot holder misses every key, stale data aside", Verify::reset64MissesAll );
 		check( "all three unpublished read shapes agree, including past slot 64", Verify::unboundReadShapesAgree );
 		check( "keys( dst ) reuses, terminates, and agrees with keys()", Verify::keysDstReusesAndTerminates );
@@ -130,6 +131,45 @@ public final class Verify {
 			}
 		}
 	}
+	/**
+	 * The beginBulk/endBulk window: the arrays arrive to the caller and the count commits once, so the fill must land
+	 * on the same key set, order and capacity as put. The two ways it could break silently are a window opened on a
+	 * holder the caller does not own, and a resize inside the window leaving the caller writing into abandoned arrays.
+	 */
+	private static void cursorMatchesPut() {
+		for ( int n: new int[] { 1, 5, 13, 30, 50, 100 } ) {
+			Key[] keys = new Key[ n ];
+			for ( int i = 0; i < n; i++ ) keys[ i ] = new Key( "k" + ( i + 1 ) );
+
+			KeyValueArrHashed filled = new KeyValueArrHashed( n );
+			for ( int i = 0; i < n; i++ ) filled.put( keys[ i ], i + 1 );
+
+			KeyValueArrHashed cur = new KeyValueArrHashed( n );
+			KeyValueArrHashed.Holder x = cur.beginBulk( n );
+			if ( x == null ) throw new AssertionError( "beginBulk refused an unbound holder at " + n );
+			for ( int i = 0; i < n; i++ ) {
+				x.hashes[ i ] = keys[ i ].h64();
+				x.data[ i * 2 ] = keys[ i ];
+				x.data[ i * 2 + 1 ] = i + 1;
+			}
+			cur.endBulk( x, n );
+
+			if ( cur.size() != n ) throw new AssertionError( "cursor size wrong at " + n );
+			if ( cur.capacity() != filled.capacity() ) throw new AssertionError( "cursor fill resized at " + n );
+			for ( int i = 0; i < n; i++ ) {
+				if ( cur.getAtKey( i ) != filled.getAtKey( i ) ) throw new AssertionError( "cursor key order wrong at " + n );
+				if ( !cur.get( keys[ i ] ).equals( i + 1 ) ) throw new AssertionError( "cursor value wrong at " + n );
+			}
+
+			// A published holder must not be handed out: the caller would write into a snapshot readers are scanning.
+			KeyValueArrHashed pub = new KeyValueArrHashed( n );
+			for ( int i = 0; i < n; i++ ) pub.put( keys[ i ], i + 1 );
+			pub.bind();
+			if ( pub.beginBulk( n ) != null ) throw new AssertionError( "beginBulk opened a window on a bound holder" );
+		}
+	}
+
+
 
 	private static void check( String name, Runnable r ) {
 		try {

@@ -48,7 +48,9 @@ public final class KeyValueArrHashed {
 	 */
 	static final Key[] EMPTY_KEYS = new Key[ 0 ];
 
-	private static final class Holder {
+	// Package-private, matching `KeyValueHolder.Holder` on the branch: `beginBulk` hands this type to the caller, so
+	// a private nested class would not compile the cursor arm.
+	static final class Holder {
 		// mutable while unbound: a request-local holder grows into the same snapshot, a synced one is replaced
 		Object[] data;              // pairs at [0, count*2), contiguous
 		long[] hashes;              // parallel 64-bit hashes at [0, count), contiguous
@@ -529,6 +531,34 @@ public final class KeyValueArrHashed {
 		x.count = c + n;
 		if ( h != x ) throw new IllegalStateException( "bulk fill landed on an abandoned holder" );
 	}
+
+	// SPIKE ONLY - {@code putBlind} with the safeguards off: no map probe, no synced probe, no post-write
+	// revalidate, and no grow. Contract is the one the construction fill already proves: fresh, unbound,
+	// unpublished, single writer, distinct keys, capacity >= count + 1.
+	void putBlindStripped( Key key, Object value ) {
+		Holder x = h;
+		int n = x.count;
+		x.hashes[ n ] = key.h64();
+		x.data[ n * 2 ] = key;
+		x.data[ n * 2 + 1 ] = value;
+		x.count = n + 1;
+	}
+
+	// SPIKE ONLY - Approach B's fill window: hand the caller the arrays so the loop never touches volatile `h` or
+	// `count`, and commit once at the end. `beginBulk` returns null on a synced or converted holder so the caller
+	// falls back to the safe path instead of filling something it doesn't own.
+	Holder beginBulk( int neededCapacity ) {
+		if ( synced || h.map != null ) return null;
+		if ( neededCapacity > h.hashes.length ) ensureCapacity( neededCapacity );
+		return h;
+	}
+
+	void endBulk( Holder x, int newCount ) {
+		x.count = newCount;
+		if ( h != x ) throw new IllegalStateException( "bulk fill landed on an abandoned holder" );
+	}
+
+
 
 
 	private boolean putBound( Key key, Object value, long targetHash ) {
