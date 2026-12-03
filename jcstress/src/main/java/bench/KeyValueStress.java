@@ -552,7 +552,7 @@ public final class KeyValueStress {
 
 		@Actor
 		public void reader( L_Result r ) {
-			if ( !a.isBound() ) {
+			if ( !a.isSynced() ) {
 				r.r1 = "unpublished";
 				return;
 			}
