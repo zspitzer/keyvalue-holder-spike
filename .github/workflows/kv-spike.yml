@@ -85,7 +85,7 @@ on:
         # resolve absolute ns, and a sharded run inflates them by 3-18% while preserving ratios.
         description: 'Run a phase 6 gate leg (ratios only, sharded 4)'
         type: choice
-        options: [ 'off', 'stride2', 'mask', 'miss', 'overwrite', 'shape', 'bound100', 'converted', 'delete', 'empty', 'keys' ]
+        options: [ 'off', 'stride2', 'mask', 'miss', 'overwrite', 'shape', 'bound100', 'converted', 'delete', 'empty', 'keys', 'populate', 'populateLazy', 'populatePresize', 'populateThesis', 'refill' ]
         default: 'off'
       tag:
         # Names the capture the same way a desktop round does (<round>-<gate>), so two dispatches
@@ -129,7 +129,7 @@ on:
 
 jobs:
   arm:
-    if: ${{ inputs.arch == 'arm' || inputs.arch == 'both' }}
+    if: ${{ inputs.arch == 'arm' || inputs.arch == 'both' || inputs.arch == 'all' }}
     runs-on: ubuntu-24.04-arm
     # 180 is not a budget, it is where a runaway dispatch gets cut off with no evidence. A stress
     # round needs ~21 h here; two of them died at exactly this limit (46333811650, 46332434147).
@@ -409,7 +409,7 @@ jobs:
             results
 
   x86:
-    if: ${{ inputs.arch == 'x86' || inputs.arch == 'both' }}
+    if: ${{ inputs.arch == 'x86' || inputs.arch == 'both' || inputs.arch == 'all' }}
     # The control. A difference between a laptop and arm is uninterpretable - arch, or clock, or
     # cache, or shared-host noise? A difference between these two runners on the same fleet, same
     # JDK, same workflow is architecture. Without it the arm delta is just another host.
