@@ -99,6 +99,9 @@ jobs:
           echo "runners: $os"
 
   perf:
+    # A skipped `warm` (mac-only dispatch) must not skip this job: GitHub skips dependents when a
+    # needed job is skipped unless `if` says otherwise. Only a failed warm is a reason to stop.
+    if: ${{ needs.parity.result == 'success' && needs.warm.result != 'failure' }}
     needs: [ warm, parity ]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -227,7 +230,9 @@ jobs:
             awk -v label="$arch/JDK${jdk#jdk}" -v mode=md -v ratios=1 -f ci/matrix.awk "$capture" >> matrix.md 2>&1
             printf "\n" >> matrix.md
           done
-          [ -s matrix.md ] || echo "no perf-* artifacts to merge"
+          # A round with no legs has no matrix.md at all, which made this step fail on `cat` rather
+          # than report the hole - the same distinction r43 needed to make.
+          [ -s matrix.md ] || printf 'no perf-* artifacts to merge - no leg produced a capture\n' > matrix.md
           cat matrix.md >> "$GITHUB_STEP_SUMMARY"
 
       # The summary only lives as long as the run; the artifact is what makes a round quotable after
