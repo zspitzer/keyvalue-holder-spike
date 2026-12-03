@@ -26,8 +26,8 @@
 
 BEGIN {
 	# Method suffix, in the order the columns print, and the label each one prints as.
-	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderEnsure HolderBulk TemplateCopy", suffix, " " )
-	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled ensure bulk templateCopy", lab, " " )
+	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderStripped HolderEnsure HolderBulk ValidatedScan ValidatedTable TemplateCopy HolderCursor", suffix, " " )
+	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled stripped ensure bulk validatedScan validatedTable templateCopy cursor", lab, " " )
 	ntab   = split( "getHit getMiss putOverwrite delete populate populateLazy refill", tables, " " )
 	leg    = label      # arm64 / x86 / mac / desktop - the caller knows, the capture does not
 	mode   = mode       # csv | md, default both
@@ -114,7 +114,14 @@ END {
 				gone = gone ( gone ? ", " : "" ) holes[ tables[ t ] SUBSEP a ]
 			if ( gone != "" ) printf "\n> no rows in this capture for: %s\n", gone
 		}
-		if ( ratios == "1" ) ratioTables()
+		# Prefill ratios, printed only for tables that carry a presized `Hm` row. Every phase 9 claim
+		# is stated against presized Hm, not against the synced shapes `ratioTables` uses, so without
+		# this a CI capture of `populatePresize` quotes ns that cannot be read as a verdict.
+		if ( ratios == "1" ) {
+			ratioTables()
+			prefillRatios()
+			cursorRatios()
+		}
 	}
 }
 
@@ -186,5 +193,90 @@ function ratioTables(   t, i, k, den, line, d ) {
 			}
 			print "|" line " |"
 		}
+	}
+}
+
+# The presized-`Hm` denominator is the only map comparison phase 10 has to beat, and the two
+# crossovers the round exists to settle (bulk vs templateCopy, validatedTable vs validatedScan) are
+# ratios against it. Columns are the arms that could ship, in the order the reader checks them.
+# `cursor` is a refill of a holder that already exists, so `cursor/Hm` says "cheaper than building
+# the map fresh", not "cheaper than the pooled map" - it is read that way, and the row says so.
+function prefillRatios(   t, i, k, den, line, a, arms, labs, any, na ) {
+	# exact, bulk, validatedScan, validatedTable, templateCopy, cursor - indexes into suffix[]/lab[].
+	na = split( "8 13 14 15 16 17", arms, " " )
+	for ( a = 1; a <= na; a++ ) labs[ a ] = lab[ arms[ a ] ]
+	any = 0
+	for ( t = 1; t <= ntab; t++ ) {
+		if ( tables[ t ] != "populate" && tables[ t ] != "populateLazy" && tables[ t ] != "refill" ) continue
+		for ( i = 1; i <= nsweep; i++ )
+			if ( ( tables[ t ] SUBSEP 3 SUBSEP sizes[ i ] ) in s ) { any = 1; break }
+	}
+	if ( !any ) return
+
+	print ""
+	print "### ratio vs presized Hm (same capture, so the host cancels out)"
+	print ""
+	print "lower than 1.00x means the holder fill wins. `cursor` refills a holder that already exists,"
+	print "so cursor/Hm is 'cheaper than building a fresh map', not 'cheaper than the pooled map'."
+	print ""
+	for ( t = 1; t <= ntab; t++ ) {
+		if ( tables[ t ] != "populate" && tables[ t ] != "populateLazy" && tables[ t ] != "refill" ) continue
+		# Skip a table with no rows of its own, so a leg that did not run populateLazy prints nothing
+		# rather than an empty header the reader has to notice by hand.
+		# Print a table only when it has BOTH a presized-Hm denominator and at least one numerator arm:
+		# a `refill` capture has an `Hm` row but no fill arms, and an all-dash header reads like a
+		# result nobody can interpret.
+		any = 0
+		for ( i = 1; i <= nsweep; i++ ) {
+			if ( !( ( tables[ t ] SUBSEP 3 SUBSEP sizes[ i ] ) in s ) ) continue
+			for ( a = 1; a <= na; a++ )
+				if ( ( tables[ t ] SUBSEP arms[ a ] SUBSEP sizes[ i ] ) in s ) { any = 1; break }
+			if ( any ) break
+		}
+		if ( !any ) continue
+		printf "\n| %s |", tables[ t ]
+		for ( a = 1; a <= na; a++ ) printf " %s/Hm |", labs[ a ]
+		printf "\n| --: |"
+		for ( a = 1; a <= na; a++ ) printf " --: |"
+		printf "\n"
+		for ( i = 1; i <= nsweep; i++ ) {
+			den = s[ tables[ t ] SUBSEP 3 SUBSEP sizes[ i ] ]
+			line = sizes[ i ]
+			for ( a = 1; a <= na; a++ ) {
+				k = tables[ t ] SUBSEP arms[ a ] SUBSEP sizes[ i ]
+				line = line " | " ( ( den > 0 && k in s ) ? sprintf( "%.2f", s[ k ] / den ) : "-" )
+			}
+			print "|" line " |"
+		}
+	}
+}
+
+# `populateHolderCursor` is a method on PopulateBench, so tableOf() files it in `populate`, while the
+# pooled baseline `refillHolderBare` sits in `refill`. The pooling ratio phase 9 quotes (0.48x down to
+# 0.20x) spans the two tables, so it cannot be read off one table's rows - hence its own block. Only
+# prints when a capture ran both cells, which is `gate refill`, not `gate populate`.
+function cursorRatios(   i, den, key, line, any ) {
+	any = 0
+	for ( i = 1; i <= nsweep; i++ )
+		if ( ( "refill" SUBSEP 1 SUBSEP sizes[ i ] ) in s && ( "populate" SUBSEP 17 SUBSEP sizes[ i ] ) in s ) { any = 1; break }
+	if ( !any ) return
+
+	print ""
+	print "### cursor vs the pooled fill (the beginBulk/endBulk window against refillHolderBare)"
+	print ""
+	print "both cells on the SAME recycled holder, so this is the pooling verdict: the window is what"
+	print "phase 10 has to ship to beat the holder's own put loop. 1 op per invocation, zero allocation."
+	print ""
+	print "| n | cursor / refillHolderBare |"
+	print "| --: | --: |"
+	for ( i = 1; i <= nsweep; i++ ) {
+		den = s[ "refill" SUBSEP 1 SUBSEP sizes[ i ] ]
+		# The key, not the score - `k in s` after assigning the score would test the score as a key and
+		# miss every row, which is what a run of dashes looks like from the outside.
+		den = s[ "refill" SUBSEP 1 SUBSEP sizes[ i ] ]
+		key = "populate" SUBSEP 17 SUBSEP sizes[ i ]
+		line = sizes[ i ]
+		line = line " | " ( ( den > 0 && ( key in s ) ) ? sprintf( "%.2f", s[ key ] / den ) : "-" )
+		print "|" line " |"
 	}
 }

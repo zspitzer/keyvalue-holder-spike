@@ -1,0 +1,227 @@
+name: perf
+
+# One dispatch = one round. Both axes are JSON arrays so a round's width is a dispatch choice, not a
+# file edit: 3 runners x 2 JDKs x N gates is 30 jobs for the full prefill sweep, and a dispatch that
+# only wants the thesis leg asks for 6.
+#
+# RATIOS ONLY, always. A GitHub runner moves 10-20% between runs, which is bigger than most of the
+# gaps this repo exists to resolve, so nothing on this page is quotable as an absolute ns/op - see
+# ci/matrix.awk for the same argument, and `ratios=1` is why the compare job sets it.
+#
+# `fail-fast: false` is the load-bearing setting, not a nicety. A round is evidence; if one leg dies
+# for a reason that has nothing to do with the measurement (a build break, a bad cell name) the legs
+# that already produced data must still be readable. Round r43 lost every leg of all 10 dispatches to
+# a single stale symbol in a module this workflow does not even build.
+#
+# Nothing here builds jcstress/pom.xml. The stress leg is in jcstress.yml and it is the only thing
+# that compiles the stress sources, so perf and correctness cannot block each other again.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jdk:
+        description: 'Temurin JDKs as a JSON array'
+        type: string
+        default: '["25", "27"]'
+      gate:
+        description: 'gate arms as a JSON array. Valid: stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill'
+        type: string
+        default: '["populatePresize", "populateThesis", "refill"]'
+      tier:
+        # gate.sh owns the fork/iteration budget; `smoke` is direction only and must never produce a
+        # decision. `gate` is the arm a conclusion is drawn from.
+        description: 'smoke (~40s/leg, direction only) or gate (~7min/leg, a decision)'
+        type: choice
+        options: [ smoke, gate ]
+        default: gate
+      arch:
+        description: 'Which runners to run'
+        type: choice
+        options: [ arm, x86, mac, linux, all ]
+        default: all
+      round:
+        description: 'Round number for the capture tag, e.g. 43 -> r43-populateThesis. Empty means ci-<gate>.'
+        type: string
+        default: ''
+      superword:
+        description: 'Disable C2 SuperWord in the measurement fork (the scan A/B)'
+        type: choice
+        options: [ on, off ]
+        default: on
+      maxvector:
+        description: 'Cap MaxVectorSize in the measurement fork (the width probe)'
+        type: choice
+        options: [ default, 16 ]
+        default: default
+      knobs:
+        # Reaches the fork through JVM_FLAGS, so a dispatch measures the shape the round recorded
+        # rather than the shipped one. Blank means shipped.
+        description: 'Sysprops for every fork, e.g. -Dkv.plainHolds=true'
+        type: string
+        default: ''
+
+jobs:
+  # Populate ~/.m2 once so the matrix legs restore a cache instead of all hitting Maven Central at
+  # the same time. The key carries no os and no JDK: a perf round and a stress round share the
+  # dependency set, and one warm job should serve both.
+  warm:
+    if: ${{ inputs.arch != 'mac' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: pom.xml
+      - name: build
+        run: mvn -B -q -DskipTests package
+
+  perf:
+    # matrix at job level, so `if` can filter the os axis against the dispatch's arch choice - a step
+    # level filter would leave 20 jobs that skip their steps rather than 6 that never start.
+    if: ${{ inputs.arch == 'all' ||
+      ( inputs.arch == 'linux' && ( matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'ubuntu-24.04' ) ) ||
+      ( inputs.arch == 'arm' && matrix.os == 'ubuntu-24.04-arm' ) ||
+      ( inputs.arch == 'x86' && matrix.os == 'ubuntu-24.04' ) ||
+      ( inputs.arch == 'mac' && matrix.os == 'macos-latest' ) }}
+    needs: warm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04-arm, ubuntu-24.04, macos-latest ]
+        jdk: ${{ fromJSON(inputs.jdk) }}
+        gate: ${{ fromJSON(inputs.gate) }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+          cache: maven
+          cache-dependency-path: pom.xml
+
+      - name: record the machine
+        run: |
+          set -euo pipefail
+          uname -m
+          nproc 2>/dev/null || sysctl -n hw.ncpu
+          java -version 2>&1 | head -3
+          java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
+
+      # Root jar only. jcstress/pom.xml is the stress module's problem (jcstress.yml).
+      - name: build
+        run: mvn -B -q -DskipTests package
+
+      - name: gate leg
+        run: |
+          set -euo pipefail
+          # TAG carries the round, so gate.sh derives ROUND from the prefix and the capture header
+          # names the round the same way a desktop capture does.
+          TAG="${{ inputs.round && format('r{0}-{1}', inputs.round, matrix.gate) || format('ci-{0}', matrix.gate) }}"
+
+          # gate.sh builds its own JVM_FLAGS from JMH_FLAGS + KNOBS and ignores any exported
+          # JVM_FLAGS, so the probe flags go in as JMH_FLAGS and the sysprops stay in KNOBS - that
+          # separation is what keeps a JVM-flag probe distinguishable from a code-shape A/B in the
+          # capture header. The old kv-spike.yml exported JVM_FLAGS, which silently did nothing here.
+          JMH_FLAGS=""
+          if [ "${{ inputs.superword }}" = "off" ]; then JMH_FLAGS="-XX:-UseSuperWord"; fi
+          if [ "${{ inputs.maxvector }}" != "default" ]; then JMH_FLAGS="${JMH_FLAGS} -XX:MaxVectorSize=${{ inputs.maxvector }}"; fi
+
+          # SHARDS=1 on macOS on purpose: a macOS runner is ~4 cores and concurrent JMH JVMs on a
+          # small host inflate both arms and can invert a small delta (the r24/r34 lesson). Linux
+          # runners have cores to spare, and the cells are single-threaded so shards do not contend.
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then SHARDS=1; else SHARDS=4; fi
+
+          TAG="$TAG" ROUND="${TAG%%-*}" ROUND="${ROUND#r}" SHARDS="$SHARDS" OUT=. \
+            KNOBS="${{ inputs.knobs }}" JMH_FLAGS="$JMH_FLAGS" bash ci/gate.sh "${{ inputs.tier }}" "${{ matrix.gate }}" 2>&1 | tee gate.txt
+          test "${PIPESTATUS[0]}" -eq 0
+
+      # Allocation is the half of the prefill verdict that decides shipping, and gate.sh captures it
+      # via -prof gc while deliberately not printing an ns column from it. Pull the numbers out of
+      # the capture instead of re-running with the profiler on, which changes the measured shape.
+      - name: allocation
+        if: ${{ always() }}
+        run: |
+          TAG="${{ inputs.round && format('r{0}-{1}', inputs.round, matrix.gate) || format('ci-{0}', matrix.gate) }}"
+          grep -hE '^Benchmark|gc\.alloc\.rate\.norm' "$TAG.txt" > alloc.txt || echo "(no capture - leg did not run)"
+
+      # The capture file is named for the leg, so `pattern: perf-*` plus download-artifact's
+      # directory-per-artifact layout is what lets the compare job label every column without a
+      # manifest that can drift.
+      - name: upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-${{ matrix.os }}-jdk${{ matrix.jdk }}-${{ matrix.gate }}
+          path: |
+            ${{ inputs.round && format('r{0}-{1}', inputs.round, matrix.gate) || format('ci-{0}', matrix.gate) }}.txt
+            ${{ inputs.round && format('r{0}-{1}', inputs.round, matrix.gate) || format('ci-{0}', matrix.gate) }}-shard*.txt
+            alloc.txt
+            gate.txt
+
+  # One summary across every leg, run whether the legs passed or failed - a dead leg beside the
+  # numbers the others produced is itself worth seeing. Labels come from the artifact dir name.
+  compare:
+    needs: perf
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: perf-*
+          path: legs
+
+      # matrix.awk takes one capture per invocation, so each leg contributes its own tables. Ratios
+      # are on because every number here came off a shared runner.
+      - name: matrix
+        run: |
+          set -uo pipefail
+          for d in $(ls -d legs/perf-* 2>/dev/null | sort); do
+            [ -d "$d" ] || continue
+            name="${d#legs/}"
+            # perf-ubuntu-24.04-arm-jdk25-populateThesis -> arm64 / JDK25 / populateThesis
+            #
+            # Parse from the RIGHT: the runner name itself contains a dash (`ubuntu-24.04-arm`), so a
+            # left-anchored split labels that leg "ubuntu" and silently mislabels every arm64 column.
+            # Gate names are dash-free and the JDK segment is always `jdkNN`, so the last two segments
+            # are unambiguous and everything before them is the runner.
+            gate="${name##*-}"
+            rest="${name%-*}"
+            jdk="${rest##*-}"
+            os="${rest%-*}"; os="${os#perf-}"
+            case "$os" in
+              ubuntu-24.04-arm ) arch=arm64 ;;
+              ubuntu-24.04 ) arch=x86 ;;
+              macos-latest ) arch=mac ;;
+              * ) arch="$os" ;;
+            esac
+            jdk="${jdk#jdk}"
+            # find rather than ls: `ls` exits 1 when the glob matches nothing, and under pipefail
+            # that makes the command substitution fail and set -e kills the whole compare step -
+            # which is exactly the round r43 would have needed to report instead of dying.
+            capture="$(find "$d" -maxdepth 1 -name '*.txt' ! -name '*-shard*' -print -quit 2>/dev/null || true)"
+            printf "\n## %s / JDK %s / %s\n\n" "$arch" "${jdk#jdk}" "$gate" >> matrix.md
+            if [ -z "$capture" ]; then
+              printf "no capture uploaded - the leg did not produce one. See the run log.\n\n" >> matrix.md
+              continue
+            fi
+            awk -v label="$arch/JDK${jdk#jdk}" -v mode=md -v ratios=1 -f ci/matrix.awk "$capture" >> matrix.md 2>&1
+            printf "\n" >> matrix.md
+          done
+          [ -s matrix.md ] || echo "no perf-* artifacts to merge"
+          cat matrix.md >> "$GITHUB_STEP_SUMMARY"
+
+      # The summary only lives as long as the run; the artifact is what makes a round quotable after
+      # the fact instead of re-run.
+      - name: upload matrix
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-matrix
+          path: matrix.md

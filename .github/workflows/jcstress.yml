@@ -1,0 +1,299 @@
+name: jcstress
+
+# Correctness on a weakly ordered CPU. Binary: clean or not. Nothing here is a measurement - a perf
+# round lives in perf.yml and builds nothing in this module.
+#
+# The arm leg exists because x86 does not reorder stores, so a clean x86 result proves nothing about
+# the publication window. x86 runs anyway as the architecture control: a difference between the two
+# on the same fleet, same JDK, same workflow is architecture, not clock or cache.
+#
+# THE NEGATIVE CONTROL IS THE POINT. Without it every green run above is worthless - a suite that
+# cannot observe a torn read passes trivially. It is only meaningful on arm, and the x86 job does not
+# run it on purpose: see the note there.
+#
+# WALL AND CORE BUDGET - measured 2026-11-30, so a dispatch is not a guess. jcstress is fork-bound
+# and fork startup is host-bound: the arm runner pays ~30s per fork, a 9950X3D desktop ~3.5s, so the
+# same leg is ~8x cheaper at home.
+#
+#   quick    1 fork x 5 iters x 200ms      173 s (run 46335612755); 811 s at repeat 2
+#   stress   100 stress forks x 50 x 1000ms  ~50s/fork -> ~83 min PER ARM
+#
+# Never dispatch `mode: stress` against the whole suite: ~42h of wall against the 180 minute limit
+# below, and it does not fail early - it gets cut off mid-suite. Runs 46333811650 and 46332434147 each
+# burned 3h and completed only BlindAppendVsPublish (first alphabetically), so the negative control
+# never ran and the summary reported zero arms. ci/jcstress.sh takes no -t filter and no capped
+# -fsm/-iters/-time budget, so stress needs a suite-scoped run it cannot currently do.
+#
+# CORE BUDGET is separate from wall. 14 arms take 2 @Actor threads, BlindAppendVsPublish takes 3:
+# 31 hard-spinning threads for the whole suite. jcstress pins actors to CPUs on Linux; Windows
+# affinity is N/A, so nothing is reserved - sharding on a laptop spreads the same 31 threads over the
+# same cores rather than creating headroom.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jdk:
+        description: 'Temurin JDKs as a JSON array'
+        type: string
+        default: '["25", "27"]'
+      mode:
+        description: 'jcstress preset. stress cannot finish in this runner - see the budget block'
+        type: choice
+        options: [ quick, default, tough, stress ]
+        default: quick
+      arch:
+        description: 'Which runners to run. mac is not an option: jcstress needs Linux affinity semantics'
+        type: choice
+        options: [ arm, x86, both ]
+        default: both
+      repeat:
+        # Multiplies the whole leg, not just the chance of catching a rare reordering: quick repeat 2
+        # is 811s against 450s at repeat 1. Repeats are separate dispatches, not a loop in one step.
+        description: 'How many times to repeat the jcstress run'
+        default: '2'
+      knobs:
+        # The correctness leg and the perf leg read the same sysprops. A stress run without them tests
+        # the shipped shape, so a clean arm result says nothing about -Dkv.plainHolds.
+        description: 'Sysprops for every fork, e.g. -Dkv.plainHolds=true'
+        type: string
+        default: ''
+
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            jcstress/pom.xml
+      # Both modules, once: this is the only job that populates ~/.m2 for a stress round, and the
+      # module boundary that broke r43 is exactly the thing a warm build would have caught.
+      - name: build both modules
+        run: |
+          mvn -B -q -DskipTests package
+          mvn -B -q -f jcstress/pom.xml -DskipTests package
+
+  arm:
+    if: ${{ inputs.arch == 'arm' || inputs.arch == 'both' }}
+    needs: warm
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: ${{ fromJSON(inputs.jdk) }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            jcstress/pom.xml
+
+      - name: record the machine
+        run: |
+          set -euo pipefail
+          nproc
+          java -version 2>&1 | head -3
+          # The phase 6 host surprise: a box assumed to be narrow-AVX turned out to be full AVX-512,
+          # which inverted every conclusion drawn from it. Never capture without this.
+          java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
+
+      # The stress jar is the only thing that compiles jcstress/src plus ../src/main/java together,
+      # so this is where a model change that breaks the stress arms gets caught in CI.
+      - name: build
+        run: mvn -B -q -f jcstress/pom.xml -DskipTests package
+
+      # Runs the FULL suite - ci/jcstress.sh takes no -t filter, which is what makes the arm-count
+      # assertion below meaningful.
+      - name: jcstress
+        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results "${{ inputs.knobs }}"
+
+      # THE NEGATIVE CONTROL. `set -e` is deliberately absent: the failing run is the expected
+      # outcome and its exit code is the assertion. Grep the transcript, not the exit code -
+      # jcstress can exit 0 with a FORBIDDEN recorded.
+      #
+      # Two controls, and they fire for different reasons. Neither is optional.
+      #   (1) EPOCH ARMS - UpdateVsGet re-writes an existing key, the only put path that does the
+      #       odd-epoch dance. Dropping the reader's `h == x && x.epoch == e` must let it see a
+      #       half-written slot. This is the control that proves -Dkv.novalidate works at all.
+      #   (2) PUBLICATION ARMS - putBlind NEVER touches epoch, so NO_VALIDATE is structurally
+      #       irrelevant to them. They are here because they are the arms the ARM job exists for.
+      - name: negative control (must fail)
+        run: |
+          set -uo pipefail
+          rc=0
+          java -jar jcstress/target/jcstress.jar \
+            -t 'bench\.KeyValueStress\.(UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete|BlindAppendVsPublish|PublishThenRead)' \
+            -m "${{ inputs.mode }}" \
+            -jvmArgs '-XX:+UnlockDiagnosticVMOptions -Dkv.novalidate=true' \
+            -r results/novalidate 2>&1 \
+            | grep -v -E '^\((ETA|Sampling|JVMs|CPUs|Results):' | tee -a novalidate.txt || rc=$?
+          if ! grep -qi 'Observed forbidden state' novalidate.txt; then
+            echo "::error::negative control did not fire. With epoch validation disabled nothing was"
+            echo "::error::flagged, so the arms above cannot observe a torn read and their green"
+            echo "::error::result proves nothing."
+            exit 1
+          fi
+          # A FORBIDDEN on the publication arms alone would mean the two mechanisms got conflated.
+          if ! grep -i 'Observed forbidden state' novalidate.txt | grep -qE 'UpdateVsGet|DeleteShiftVsPositional|IteratorPairVsDelete'; then
+            echo "::error::a FORBIDDEN outcome appeared, but not on an epoch arm - so the control did"
+            echo "::error::not exercise the epoch re-validation path and proves nothing"
+            exit 1
+          fi
+          grep -E 'FORBIDDEN|RESULT' novalidate.txt | tee -a novalidate-summary.txt || true
+          echo "negative control fired on an epoch arm as required (run exit code was $rc, ignore it)"
+
+      # Which arms reached the runner at all. jcstress silently skips anything needing more threads
+      # than it has, so a suite that ran 12 of 13 looks exactly like a clean 13.
+      - name: step summary
+        if: always()
+        run: |
+          set -uo pipefail
+          JS=jcstress.txt
+          NV=novalidate.txt
+          [ -f "$JS" ] || JS=/dev/null
+          [ -f "$NV" ] || NV=/dev/null
+          S="$GITHUB_STEP_SUMMARY"
+          {
+            echo "## jcstress arm - JDK ${{ matrix.jdk }}, \`${{ inputs.mode }}\` x${{ inputs.repeat }}"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| cores (nproc) | $(nproc) |"
+            echo "| arch | $(uname -m) |"
+            echo "| java | $(java -version 2>&1 | head -1) |"
+            echo "| fork knobs | \`${{ inputs.knobs }}\` |"
+            echo
+          } >> "$S"
+
+          {
+            echo "### Arms"
+            echo
+            if grep -q 'would not run' "$JS" 2>/dev/null; then
+              echo "> **dropped for thread count:** $(grep -B2 'would not run' "$JS" | grep -oE '^ *[0-9]+ actors' | tr -d ' ' | tr '\n' ' ')"
+              echo
+              echo "> Any arm it names did **not** execute, so a green run here means nothing about those arms."
+              echo
+            fi
+            ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
+            echo "| arm | verdict |"
+            echo "| --- | --- |"
+            if [ -n "$ran" ]; then
+              for a in $ran; do
+                if grep -qE "\[FAILED\] bench\.KeyValueStress\.$a\b" "$JS"; then
+                  note="FAILED"
+                  grep -qi "Observed forbidden state.*$a\b" "$JS" && note="FAILED (forbidden)" || true
+                  case "$a" in ResetVsGet) note="FAILED *(known: unguarded reset())*" ;; esac
+                  echo "| \`$a\` | **$note** |"
+                else
+                  echo "| \`$a\` | OK |"
+                fi
+              done
+            else
+              echo "| (none parsed) | no jcstress transcript |"
+            fi
+            echo
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
+            echo
+          } >> "$S"
+
+          {
+            echo "### Negative control"
+            echo
+            hits=$(grep -i 'Observed forbidden state' "$NV" 2>/dev/null | wc -l || true)
+            if [ "$hits" -gt 0 ]; then
+              echo "Fired - **$hits** forbidden observations with \`-Dkv.novalidate=true\`:"
+              echo
+              grep -i 'Observed forbidden state' "$NV" | sed -E 's/ \[-XX.*//' | sort | uniq -c | sed -E 's/^ +([0-9]+) /- **\1x** /' || true
+            else
+              echo "**Did not fire** - nothing was flagged with validation disabled, so the arms above"
+              echo "cannot observe a torn read and their green result proves nothing."
+            fi
+          } >> "$S"
+          cp "$S" summary.md 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: jcstress-arm-jdk${{ matrix.jdk }}-${{ inputs.mode }}
+          path: |
+            jcstress.txt
+            summary.txt
+            summary.md
+            novalidate.txt
+            novalidate-summary.txt
+            results
+
+  x86:
+    if: ${{ inputs.arch == 'x86' || inputs.arch == 'both' }}
+    needs: warm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: ${{ fromJSON(inputs.jdk) }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            jcstress/pom.xml
+
+      - name: record the machine
+        run: |
+          set -euo pipefail
+          nproc
+          java -version 2>&1 | head -3
+          java -XX:+PrintFlagsFinal -version 2>/dev/null | grep -Ei 'UseSuperWord|MaxVectorSize|UseAVX|UseSSE' || true
+
+      - name: build
+        run: mvn -B -q -f jcstress/pom.xml -DskipTests package
+
+      - name: jcstress
+        run: bash ci/jcstress.sh "${{ inputs.mode }}" "${{ inputs.repeat }}" results "${{ inputs.knobs }}"
+
+      # No negative control here, and that is deliberate: the control depends on store reordering,
+      # which x86 does not do, so it cannot fire. Running it anyway would either fail the job or
+      # teach everyone to ignore a red step. The arm job carries it.
+
+      - name: step summary
+        if: always()
+        run: |
+          set -uo pipefail
+          JS=jcstress.txt
+          [ -f "$JS" ] || JS=/dev/null
+          ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
+          {
+            echo "## jcstress x86 (control) - JDK ${{ matrix.jdk }}, \`${{ inputs.mode }}\` x${{ inputs.repeat }}"
+            echo
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
+            echo
+            echo "Read against the arm job. The publication arms cannot fail here."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cp "$GITHUB_STEP_SUMMARY" summary.md 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: jcstress-x86-jdk${{ matrix.jdk }}-${{ inputs.mode }}
+          path: |
+            jcstress.txt
+            summary.txt
+            summary.md
+            results
