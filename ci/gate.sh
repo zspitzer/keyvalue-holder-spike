@@ -145,16 +145,46 @@ CAPTURE="$OUT/$TAG.txt"
 # neither, and read the delta rather than the absolute.
 SHARDS="${SHARDS:-1}"
 # Everything before the first '(' - the class prefix, and for a gate like `shape` the shared method
-# prefix too. A shard rebuilds its pattern from this plus its slice of the alternation.
+# prefix too. A shard rebuilds its pattern from this plus its slice of the alternation plus whatever
+# follows the first group, which for `bound100` is `(HolderBound|LhmSync)$` - that trailing group is
+# what pins the arms apart, so dropping it makes every shard measure the whole set.
 PREFIX="${CELLS%%\(*}"
 
+# Split an alternation on '|' at paren depth 0 only. Trimming the regex instead (`${CELLS#*\(}` plus
+# `%\)*`) assumes exactly one group, and `refill` has two: `PopulateBench\.(refill(a|b)|c)$`. That
+# gave the shard list a stray ')' on `Chm)` and an unclosed group on `refill(a`, so shard0 died on
+# PatternSyntaxException and shard1 on an unmatched ')'. Nested groups have to be walked, not cut.
+split_alt() {
+	local s="$1" depth=0 part="" out=()
+	for (( i=0; i<${#s}; i++ )); do
+		case "${s:i:1}" in
+			'(' ) depth=$(( depth+1 )); part="${part}(" ;;
+			')' ) depth=$(( depth-1 )); part="${part})" ;;
+			'|') if (( depth == 0 )); then out+=( "$part" ); part=""; else part="${part}|"; fi ;;
+			*) part="${part}${s:i:1}" ;;
+		esac
+	done
+	[ -n "$part" ] && out+=( "$part" )
+	printf '%s\n' "${out[@]+"${out[@]}"}"
+}
+
 if [ "$SHARDS" -gt 1 ]; then
-	# Slice the alternation, leave the prefix alone - see PREFIX above. Drop `getHit` and every
-	# shard asks JMH for methods that do not exist, which JMH reports into the shard file rather
+	# Slice the alternation at depth 0 and keep the suffix. Drop the prefix instead of the suffix and
+	# every shard asks JMH for methods that do not exist, which JMH reports into the shard file rather
 	# than on stdout, so a sharded run fails quietly while an unsharded one runs fine.
-	LIST=${CELLS#*\(}
-	LIST=${LIST%\)*}
-	IFS='|' read -r -a CELL_ARR <<< "$LIST"
+	TAIL="${CELLS#*\(}"      # everything after the first '(' of the alternation group
+	DEPTH=0
+	CUT=0
+	for (( i=0; i<${#TAIL}; i++ )); do
+		case "${TAIL:i:1}" in
+			'(' ) DEPTH=$(( DEPTH+1 )) ;;
+			')' ) if (( DEPTH == 0 )); then CUT=$i; break; fi; DEPTH=$(( DEPTH-1 )) ;;
+		esac
+	done
+	INNER="${TAIL:0:CUT}"
+	REST="${TAIL:CUT+1}"
+	CELL_ARR=()
+	while IFS= read -r cell; do CELL_ARR+=( "$cell" ); done < <(split_alt "$INNER")
 	GROUP=$(( ( ${#CELL_ARR[@]} + SHARDS - 1 ) / SHARDS ))
 	PIDS=()
 	for (( i=0; i<SHARDS; i++ )) do
@@ -164,7 +194,7 @@ if [ "$SHARDS" -gt 1 ]; then
 			done
 		[ -n "$PART" ] || continue
 		# concurrent JMH instances refuse each other's lock file by default
-		java $JVM_FLAGS -Djmh.ignoreLock=true -jar "$JAR" "$PREFIX($PART)\$" \
+		java $JVM_FLAGS -Djmh.ignoreLock=true -jar "$JAR" "$PREFIX($PART)$REST" \
 			-p "size=$SWEEP" -f "$F" -wi "$WI" -i "$I" -w "$W" -r "$R" \
 			-prof gc -rf json -rff "$OUT/$TAG-shard$i.json" > "$OUT/$TAG-shard$i.txt" 2>&1 &
 		PIDS+=( $! )
