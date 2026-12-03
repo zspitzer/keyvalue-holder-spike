@@ -64,8 +64,12 @@ jobs:
   # Populate ~/.m2 once so the matrix legs restore a cache instead of all hitting Maven Central at
   # the same time. The key carries no os and no JDK: a perf round and a stress round share the
   # dependency set, and one warm job should serve both.
+  #
+  # Always run, including on a mac-only dispatch. It costs a minute, and it is what keeps a skipped
+  # dependency from skipping `perf`: GitHub skips dependents of a skipped job, and that rule does not
+  # reliably yield to `needs.<job>.result` in a job-level `if` - round r43 proved it by starting no
+  # leg at all on `arch: mac`.
   warm:
-    if: ${{ inputs.arch != 'mac' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -99,10 +103,8 @@ jobs:
           echo "runners: $os"
 
   perf:
-    # A skipped `warm` (mac-only dispatch) must not skip this job: GitHub skips dependents when a
-    # needed job is skipped unless `if` says otherwise. Only a failed warm is a reason to stop.
-    if: ${{ needs.parity.result == 'success' && needs.warm.result != 'failure' }}
     needs: [ warm, parity ]
+    if: ${{ needs.parity.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
