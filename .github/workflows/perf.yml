@@ -78,21 +78,34 @@ jobs:
       - name: build
         run: mvn -B -q -DskipTests package
 
+  # GitHub gives a job-level `if` no `matrix` context, so the os axis cannot be filtered by the
+  # dispatch's arch choice - a step-level filter would start 30 jobs whose steps all skip. Pick the
+  # runner list here instead, and the matrix only contains the runners that were asked for.
+  parity:
+    runs-on: ubuntu-24.04
+    outputs:
+      os: ${{ steps.pick.outputs.os }}
+    steps:
+      - id: pick
+        run: |
+          case "${{ inputs.arch }}" in
+            arm )   os='["ubuntu-24.04-arm"]' ;;
+            x86 )   os='["ubuntu-24.04"]' ;;
+            mac )   os='["macos-latest"]' ;;
+            linux ) os='["ubuntu-24.04-arm","ubuntu-24.04"]' ;;
+            * )     os='["ubuntu-24.04-arm","ubuntu-24.04","macos-latest"]' ;;
+          esac
+          echo "os=$os" >> "$GITHUB_OUTPUT"
+          echo "runners: $os"
+
   perf:
-    # matrix at job level, so `if` can filter the os axis against the dispatch's arch choice - a step
-    # level filter would leave 20 jobs that skip their steps rather than 6 that never start.
-    if: ${{ inputs.arch == 'all' ||
-      ( inputs.arch == 'linux' && ( matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'ubuntu-24.04' ) ) ||
-      ( inputs.arch == 'arm' && matrix.os == 'ubuntu-24.04-arm' ) ||
-      ( inputs.arch == 'x86' && matrix.os == 'ubuntu-24.04' ) ||
-      ( inputs.arch == 'mac' && matrix.os == 'macos-latest' ) }}
-    needs: warm
+    needs: [ warm, parity ]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-24.04-arm, ubuntu-24.04, macos-latest ]
+        os: ${{ fromJSON(needs.parity.outputs.os) }}
         jdk: ${{ fromJSON(inputs.jdk) }}
         gate: ${{ fromJSON(inputs.gate) }}
 
