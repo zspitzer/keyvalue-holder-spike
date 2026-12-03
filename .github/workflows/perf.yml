@@ -220,16 +220,24 @@ jobs:
               * ) arch="$os" ;;
             esac
             jdk="${jdk#jdk}"
-            # find rather than ls: `ls` exits 1 when the glob matches nothing, and under pipefail
-            # that makes the command substitution fail and set -e kills the whole compare step -
-            # which is exactly the round r43 would have needed to report instead of dying.
-            capture="$(find "$d" -maxdepth 1 -name '*.txt' ! -name '*-shard*' -print -quit 2>/dev/null || true)"
+            # The capture is named for the leg ($TAG.txt), so select it by name rather than taking
+            # whichever *.txt sorts first: `alloc.txt` sorts ahead of every capture, and it carries
+            # gc.alloc.rate rows but no ns/op rows, so matrix.awk exits 1 on it and takes the whole
+            # compare step down while every leg succeeded.
+            # gate.sh writes the capture as $TAG.txt, and TAG is `r<round>-<gate>` or `ci-<gate>`, so
+            # `*-${gate}.txt` is the capture and nothing else in the directory. Shard fragments are
+            # excluded by the same rule: they end in `-shard<i>.txt`, not `-<gate>.txt`.
+            capture="$(find "$d" -maxdepth 1 -name "*-${gate}.txt" ! -name '*-shard*' -print -quit 2>/dev/null || true)"
             printf "\n## %s / JDK %s / %s\n\n" "$arch" "${jdk#jdk}" "$gate" >> matrix.md
             if [ -z "$capture" ]; then
               printf "no capture uploaded - the leg did not produce one. See the run log.\n\n" >> matrix.md
               continue
             fi
-            awk -v label="$arch/JDK${jdk#jdk}" -v mode=md -v ratios=1 -f ci/matrix.awk "$capture" >> matrix.md 2>&1
+            # A capture that parses to nothing is a hole to report, not a reason to stop merging the
+            # other legs - matrix.awk exits 1 on it, and this step runs under bash -e.
+            if ! awk -v label="$arch/JDK$jdk" -v mode=md -v ratios=1 -f ci/matrix.awk "$capture" >> matrix.md 2>&1; then
+              printf 'matrix.awk could not parse this capture - it has no ns/op rows\n\n' >> matrix.md
+            fi
             printf "\n" >> matrix.md
           done
           # A round with no legs has no matrix.md at all, which made this step fail on `cat` rather
