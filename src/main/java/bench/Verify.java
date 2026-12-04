@@ -708,7 +708,7 @@ public final class Verify {
 		// Slot 0 carries slot 5's hash, so one lookup matches two slots and only one of them passes equals.
 		a.collideHashes( 5, 0 );
 		a.attachSidecar( Sidecar.capacityFor( 13, 0 ) );
-		if ( a.sidecar() == null ) throw new AssertionError( "the index was not published" );
+		if ( !a.hasIndex() ) throw new AssertionError( "the index was not published" );
 		eq( a.getArm( keys[ 6 ] ), 6, "k6 resolves past the colliding slot" );
 		if ( a.getArm( keys[ 1 ] ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k1 resolved through the index" );
 	}
@@ -720,7 +720,7 @@ public final class Verify {
 		for ( int append: new int[] { 0, 1, 2 } ) {
 			if ( append == 1 ) a.put( k14, 14 );
 			if ( append == 2 ) a.remove( new Key( "k7" ) );
-			if ( append > 0 && a.sidecar() != null ) throw new AssertionError( "the index survived a write (append " + append + ")" );
+			if ( append > 0 && a.hasIndex() ) throw new AssertionError( "the index survived a write (append " + append + ")" );
 			a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
 			for ( int i = 1; i <= 13; i++ ) {
 				if ( i == 7 && append >= 2 ) continue;
@@ -732,7 +732,7 @@ public final class Verify {
 			if ( append >= 1 ) eq( a.getArm( k14 ), 14, "k14 through a rebuilt index" );
 			// An overwrite is an unmirrored write too, so it must drop the index rather than answer from it.
 			a.put( new Key( "k3" ), 999 );
-			if ( a.sidecar() != null ) throw new AssertionError( "an overwrite kept the index" );
+			if ( a.hasIndex() ) throw new AssertionError( "an overwrite kept the index" );
 			eq( a.getArm( new Key( "k3" ) ), 999, "the overwritten value reads back" );
 			// Re-attach at the arm's own capacity rule; the table is rebuilt every pass, so the next pass reads a
 			// fresh index rather than one built over arrays a write already shifted.
@@ -746,7 +746,7 @@ public final class Verify {
 		a.attachSidecar( Sidecar.capacityFor( 13, 0 ) );
 		if ( !Integer.valueOf( 13 ).equals( a.getArm( new Key( "k13" ) ) ) ) throw new AssertionError( "k13 absent before the reset" );
 		a.reset();
-		if ( a.sidecar() != null ) throw new AssertionError( "reset() left an index on the holder" );
+		if ( a.hasIndex() ) throw new AssertionError( "reset() left an index on the holder" );
 		for ( int i = 1; i <= 13; i++ ) {
 			if ( a.getArm( new Key( "k" + i ) ) != KeyValueArrHashed.NOT_FOUND ) {
 				throw new AssertionError( "k" + i + " still resolves on a reset holder" );

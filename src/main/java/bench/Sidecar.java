@@ -31,6 +31,52 @@ public final class Sidecar {
 		while ( cap < n * 2 ) cap <<= 1;
 		return cap < minSlots ? minSlots : cap;
 	}
+	/**
+	 * The shared probe: one {@code short} load, one long compare, {@code equals} only on a same-hash collision. Both
+	 * shapes - the {@code Sidecar} object and the index flattened onto the {@code Holder} - call this with the same
+	 * arguments, so a flat-vs-sidecar delta is the pointer chase and nothing else. {@code slot}, {@code hashes} and
+	 * {@code data} are read as three independent array references for exactly that reason.
+	 */
+	static Object probe( short[] slot, long[] hashes, Object[] data, Key key, long targetHash ) {
+		int mask = slot.length - 1;
+		int pos = ( int ) targetHash & mask;
+		while ( true ) {
+			short idx = slot[ pos ];
+			if ( idx == EMPTY ) return KeyValueArrHashed.NOT_FOUND;
+			if ( idx != DEAD && hashes[ idx ] == targetHash && key.equals( data[ idx * 2 ] ) ) return data[ idx * 2 + 1 ];
+			pos = ( pos + 1 ) & mask;
+		}
+	}
+
+	/** Allocate and empty-fill a slot array. The arm's whole allocation, in both shapes. */
+	static short[] newSlots( int capacity ) {
+		short[] slot = new short[ capacity ];
+		java.util.Arrays.fill( slot, EMPTY );
+		return slot;
+	}
+
+
+	/** Insert entry {@code i} into {@code slot}, probing from {@code hash}. Assumes no duplicate key. */
+	static void insertSlot( short[] slot, long[] hashes, int i, int mask ) {
+		int pos = ( int ) hashes[ i ] & mask;
+		// Tombstones are reused: without this, a remove/insert cycle leaves every slot occupied and the probe never
+		// terminates. The first DEAD slot seen is the fallback target, EMPTY is preferred.
+		int dead = -1;
+		for ( int steps = 0; steps <= mask; steps++ ) {
+			short idx = slot[ pos ];
+			if ( idx == EMPTY ) {
+				// The first tombstone on this probe path beats an empty slot further along: reusing it keeps the chain
+				// short, and without it a remove/insert cycle accumulates DEAD slots that every later probe walks past.
+				slot[ dead >= 0 ? dead : pos ] = ( short ) i;
+				return;
+			}
+			if ( idx == DEAD && dead < 0 ) dead = pos;
+			pos = ( pos + 1 ) & mask;
+		}
+		// No empty slot anywhere: reuse the first tombstone rather than spinning forever.
+		slot[ dead ] = ( short ) i;
+	}
+
 
 	/** Entry indices in insertion order, kept parallel to the holder's arrays; {@code EMPTY} means "no entry here". */
 	short[] slot;
@@ -58,25 +104,7 @@ public final class Sidecar {
 
 	/** Insert entry {@code i} into the table, probing from its hash. Assumes no duplicate key. */
 	static void insert( Sidecar s, int i ) {
-		long hash = s.hashes[ i ];
-		int mask = s.slot.length - 1;
-		int pos = ( int ) hash & mask;
-		// Tombstones are reused: without this, a remove/insert cycle leaves every slot occupied and the probe never
-		// terminates. The first DEAD slot seen is the fallback target, EMPTY is preferred.
-		int dead = -1;
-		for ( int steps = 0; steps < mask + 1; steps++ ) {
-			short idx = s.slot[ pos ];
-			if ( idx == EMPTY ) {
-				// The first tombstone on this probe path beats an empty slot further along: reusing it keeps the chain
-				// short, and without it a remove/insert cycle accumulates DEAD slots that every later probe walks past.
-				s.slot[ dead >= 0 ? dead : pos ] = ( short ) i;
-				return;
-			}
-			if ( idx == DEAD && dead < 0 ) dead = pos;
-			pos = ( pos + 1 ) & mask;
-		}
-		// No empty slot anywhere: reuse the first tombstone rather than spinning forever.
-		s.slot[ dead ] = ( short ) i;
+		insertSlot( s.slot, s.hashes, i, s.slot.length - 1 );
 	}
 
 	/**
@@ -106,14 +134,7 @@ public final class Sidecar {
 
 	/** @return the value for the key, or {@code NOT_FOUND} */
 	Object get( Key key, long targetHash ) {
-		int mask = slot.length - 1;
-		int pos = ( int ) targetHash & mask;
-		while ( true ) {
-			short idx = slot[ pos ];
-			if ( idx == EMPTY ) return KeyValueArrHashed.NOT_FOUND;
-			if ( idx != DEAD && hashes[ idx ] == targetHash && key.equals( data[ idx * 2 ] ) ) return data[ idx * 2 + 1 ];
-			pos = ( pos + 1 ) & mask;
-		}
+		return probe( slot, hashes, data, key, targetHash );
 	}
 
 	/**

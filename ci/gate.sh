@@ -126,8 +126,14 @@ case "$GATE" in
 	# so the ARM_THRESHOLD decision has to come from here. scanHit/scanMissPhase2Unbound is the baseline the delta is
 	# drawn against, not scanHitPhase2.
 	arm3unbound) CELLS='ScanBench\.(scanHit|scanMiss)(Phase2Unbound|ArmLiveUnbound|ArmFloorUnbound)$'; SWEEP=5,13,50,100 ;;
+	# Open question 4: the index flattened onto the Holder. Construction only, both shapes in one capture, so the
+	# flat-vs-sidecar delta is one allocation and two stores rather than two hosts. The read leg needs no new cells:
+	# -Dkv.flatIndex is a folded static final, so dispatching `arm3unbound` with that knob re-measures every arm
+	# cell against the same unbound scan baseline.
+	arm3flat)   CELLS='PopulateBench\.(populate(HolderCold|FlatCold)|refill(CursorSidecarInterleaved|CursorSidecarInterleavedPublishing|FlatInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
 
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete)" >&2; exit 1 ;;
+
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3flat|arm3unbound|arm3delete)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
