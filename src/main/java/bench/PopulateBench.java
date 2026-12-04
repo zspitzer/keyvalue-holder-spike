@@ -502,6 +502,39 @@ public class PopulateBench {
 	}
 
 	/**
+	 * {@link #refillCursorSidecarInterleaved} plus the one store {@code refillFloorSidecarInterleaved} has and it does
+	 * not, so the pair differs by nothing else. r61's floor-vs-cursor refill gap was the only code difference between
+	 * the two methods; if this cell reproduces it on arm64, every floor-vs-cursor build number in the spec is a
+	 * publish-vs-no-publish number and has to be re-measured with both sides publishing.
+	 */
+	@Benchmark
+	public Object refillCursorSidecarInterleavedPublishing() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = pooledCursorSidecar;
+		s.data = d;
+		s.hashes = hs;
+		s.clear();
+		int mask = s.slot.length - 1;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			long h = k.h64();
+			hs[ i ] = h;
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+			int pos = ( int ) h & mask;
+			while ( s.slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
+			s.slot[ pos ] = ( short ) i;
+		}
+		a.endBulk( x, size );
+		x.sidecar = s;
+		return a;
+	}
+
+	/**
 	 * The cold holder baseline: a fresh `KeyValueArrHashed` filled by the cursor, no sidecar.
 	 * {@link #populateHolderCursor} and every other build cell in this leg reuse `borrowed`, so the floor cell's
 	 * fresh-holder allocation had no same-pooling comparator - floor vs cursor cold was allocating-vs-probing.

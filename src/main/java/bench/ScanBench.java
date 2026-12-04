@@ -67,6 +67,14 @@ public class ScanBench {
 	KeyValueArrHashed[] armMixed;
 	/** Leg B: an always-on index at a floor capacity, so every scope pays construction and none pays the branch. */
 	KeyValueArrHashed armFloor;
+	/**
+	 * The same three shapes with {@code bind()} never called. Every other arm cell in this class runs through
+	 * {@code getArmBound()}, so it prices the seqlock pair too - two barriers on arm64, zero on x86 TSO - and the
+	 * Phase 9 census says the hot scopes are unbound. These holders take {@code getArm}'s unbound branch, and
+	 * {@code phase2Unbound} is the baseline the delta has to be drawn against.
+	 */
+	KeyValueArrHashed phase2Unbound, armLiveUnbound, armFloorUnbound;
+
 	/** Leg C follow-on: shuffled entry indices, so the delete cell cannot be predicted by C2. */
 	int[] deleteOrder;
 	Key[] hitKeys;
@@ -141,6 +149,20 @@ public class ScanBench {
 		armFloor.bind();
 		armLive.attachSidecar( sidecarCapacity( size ) );
 		armFloor.attachSidecar( Sidecar.capacityFor( size, FLOOR_SLOTS ) );
+		// The unbound trio: filled from the same keys, never bound, so the arm holders take getArm()'s unbound branch.
+		phase2Unbound = new KeyValueArrHashed( size * 2 );
+		armLiveUnbound = new KeyValueArrHashed( size * 2 );
+		armFloorUnbound = new KeyValueArrHashed( size * 2 );
+		for ( int i = 1; i <= size; i++ ) {
+			Key k = new Key( "k" + i );
+			phase2Unbound.put( k, i );
+			armLiveUnbound.put( k, i );
+			armFloorUnbound.put( k, i );
+		}
+		// Never bound. attachSidecar only writes a field, so this is a construction-time index, which is exactly what
+		// an arguments scope carries before anything captures it.
+		armLiveUnbound.attachSidecar( sidecarCapacity( size ) );
+		armFloorUnbound.attachSidecar( Sidecar.capacityFor( size, FLOOR_SLOTS ) );
 		// Alternating null and live holders in a two-slot array, so both shapes stay live in the same fork.
 		armMixed = new KeyValueArrHashed[ 2 ];
 		armMixed[ 0 ] = armLive;
@@ -339,6 +361,48 @@ public class ScanBench {
 	public Object scanMissArmFloor() {
 		return armFloor.getArm( miss() );
 	}
+
+	// ---- the same shapes, never bound ----
+	//
+	// Every cell above binds its holder, so every arm number in this testbed carries the seqlock pair on top of the
+	// probe: `EPOCH.getAcquire` plus `VarHandle.acquireFence()`, which are `ldar` and `dmb ishld` on arm64 and nothing
+	// at all on x86 TSO. That is the leading candidate for why arm64 pays roughly three times what x86 pays for the
+	// same hop, and the Phase 9 census says the hot scopes are never bound. These cells read the same holder class
+	// with `synced` false, so `getArm()` takes its unbound branch: a null check and a probe, no barriers.
+	// `scanHitPhase2Unbound` is the baseline the delta must be drawn against, not `scanHitPhase2`.
+
+	/** The unbound scan, with the index field present but never set - the shape an `arguments` scope pays today. */
+	@Benchmark
+	public Object scanHitPhase2Unbound() {
+		return phase2Unbound.get( hit() );
+	}
+
+	@Benchmark
+	public Object scanMissPhase2Unbound() {
+		return phase2Unbound.get( miss() );
+	}
+
+	@Benchmark
+	public Object scanHitArmLiveUnbound() {
+		return armLiveUnbound.getArm( hit() );
+	}
+
+	@Benchmark
+	public Object scanMissArmLiveUnbound() {
+		return armLiveUnbound.getArm( miss() );
+	}
+
+	/** Leg B's shape, unbound: always-on index, floor capacity, no branch and no seqlock. */
+	@Benchmark
+	public Object scanHitArmFloorUnbound() {
+		return armFloorUnbound.getArm( hit() );
+	}
+
+	@Benchmark
+	public Object scanMissArmFloorUnbound() {
+		return armFloorUnbound.getArm( miss() );
+	}
+
 
 	/**
 	 * Leg C's write side on a shuffled index pool, beside {@code deleteReinsertSidecar}. The sequential cursor lets C2

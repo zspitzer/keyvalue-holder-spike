@@ -28,8 +28,8 @@ BEGIN {
 	# Method suffix, in the order the columns print, and the label each one prints as.
 	# Phase 12 arm suffixes are appended after the original 17 so every hard-coded arm index in
 	# ratioTables/prefillRatios/cursorRatios (1..17) keeps pointing at the same column.
-	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderStripped HolderEnsure HolderBulk ValidatedScan ValidatedTable TemplateCopy HolderCursor Phase2 Sidecar ArmLive ArmMixed ArmNull ArmFloor CursorSidecar CursorSidecarInterleaved FloorSidecarInterleaved ReinsertSidecar ReinsertShuffled Alive Gone HolderCold", suffix, " " )
-	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled stripped ensure bulk validatedScan validatedTable templateCopy cursor phase2 sidecar armLive armMixed armNull armFloor cursorSidecar cursorSidecarIL floorSidecarIL reinsertSidecar reinsertShuffled alive gone holderCold", lab, " " )
+	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderStripped HolderEnsure HolderBulk ValidatedScan ValidatedTable TemplateCopy HolderCursor Phase2 Sidecar ArmLive ArmMixed ArmNull ArmFloor CursorSidecar CursorSidecarInterleaved FloorSidecarInterleaved ReinsertSidecar ReinsertShuffled Alive Gone HolderCold CursorSidecarInterleavedPublishing Phase2Unbound ArmLiveUnbound ArmFloorUnbound", suffix, " " )
+	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled stripped ensure bulk validatedScan validatedTable templateCopy cursor phase2 sidecar armLive armMixed armNull armFloor cursorSidecar cursorSidecarIL floorSidecarIL reinsertSidecar reinsertShuffled alive gone holderCold cursorILPub phase2Unbound armLiveUnbound armFloorUnbound", lab, " " )
 	# `scanHit`/`scanMiss` are ScanBench's phase-12 spellings of `getHit`/`getMiss`: the arm rows added a
 	# validated holder hop, so they are a different cell family and must not land in the ShapeBench tables.
 	# `removePhase2` is today's delete-and-replace, so it belongs in the `delete` table beside the arms.

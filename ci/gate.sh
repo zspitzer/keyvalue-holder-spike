@@ -116,12 +116,18 @@ case "$GATE" in
 	# Construction. The crossover the phase-12 spec needs is here rather than in the read gate: `refillHolderBare`
 	# (recycled target, ordinary puts) against `populateHolderCursor` (recycled target, cursor fill) is the point
 	# where batch prefill stops paying, and the floor columns price what leg B trades the branch for.
-	arm3build) CELLS='PopulateBench\.(populate(HolderCursor|HolderCold|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
+	arm3build) CELLS='PopulateBench\.(populate(HolderCursor|HolderCold|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|CursorSidecarInterleavedPublishing|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
 	# Deletes. `deleteReinsertShuffled` is the honest one - the sequential cursor lets the predictor fold the
 	# probe. `removePhase2` rides along as today's cost, and the half-dead reads are the degradation a delete-heavy
 	# scope lives with.
 	arm3delete) CELLS='ScanBench\.(deleteReinsertSidecar|deleteReinsertShuffled|scanHalfDeadAlive|scanHalfDeadGone|scanMissSidecar|removePhase2)$'; SWEEP=50,128,512,1000 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|refill|arm3branch|arm3floor|arm3build|arm3delete)" >&2; exit 1 ;;
+	# The arm shapes with bind() never called, so getArm() takes its unbound branch - no EPOCH load, no acquireFence.
+	# Every arm number this phase has produced is a seqlock number; Phase 9's census says the hot scopes are unbound,
+	# so the ARM_THRESHOLD decision has to come from here. scanHit/scanMissPhase2Unbound is the baseline the delta is
+	# drawn against, not scanHitPhase2.
+	arm3unbound) CELLS='ScanBench\.(scanHit|scanMiss)(Phase2Unbound|ArmLiveUnbound|ArmFloorUnbound)$'; SWEEP=5,13,50,100 ;;
+
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
