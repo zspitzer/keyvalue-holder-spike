@@ -58,6 +58,14 @@ on:
         # rather than the shipped one. Blank means shipped.
         description: 'Sysprops for every fork, e.g. -Dkv.plainHolds=true'
         type: string
+      shards:
+        # auto preserves the historical default. `1` exists for the small-n arms: a delta measured under
+        # 4-way JVM contention on a 4-core runner is a delta the runner invented, not one the shape has.
+        description: 'Concurrent JMH JVMs per leg. auto = 4 on linux, 1 on mac. Force 1 to read a <2 ns delta.'
+        type: choice
+        options: [ auto, 1, 2, 4 ]
+        default: auto
+      knobs:
         default: ''
 
 jobs:
@@ -153,7 +161,9 @@ jobs:
           # SHARDS=1 on macOS on purpose: a macOS runner is ~4 cores and concurrent JMH JVMs on a
           # small host inflate both arms and can invert a small delta (the r24/r34 lesson). Linux
           # runners have cores to spare, and the cells are single-threaded so shards do not contend.
-          if [ "${{ matrix.os }}" = "macos-latest" ]; then SHARDS=1; else SHARDS=4; fi
+          # r58 found the linux half of that assumption is not free either: SHARDS=4 on a 4-core
+          # ubuntu runner is 12 concurrent JVMs, and it inflated the absolute values 3-4x.
+          if [ "${{ inputs.shards }}" != "auto" ]; then SHARDS="${{ inputs.shards }}"; elif [ "${{ matrix.os }}" = "macos-latest" ]; then SHARDS=1; else SHARDS=4; fi
 
           TAG="$TAG" ROUND="${TAG%%-*}" ROUND="${ROUND#r}" SHARDS="$SHARDS" OUT=. \
             KNOBS="${{ inputs.knobs }}" JMH_FLAGS="$JMH_FLAGS" bash ci/gate.sh "${{ inputs.tier }}" "${{ matrix.gate }}" 2>&1 | tee gate.txt
