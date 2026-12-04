@@ -75,11 +75,11 @@ public final class KeyValueArrHashed {
 		}
 	}
 
-	/**
 	// LUCEE IMPL DIFFERENT - the shipped holder has no null marker: a converted holder hands back to StructImpl,
 	// which owns null handling (LDEV-6252), and the map is the storage. This exists so one map.get answers
 	// absent-vs-present, and is deliberately not ported.
 
+	/**
 	 * The marker a converted holder stores for a present {@code null}, so one {@code map.get} answers
 	 * absent-vs-present instead of probing twice. Nothing may put this into the pair arrays, and nothing
 	 * may hand it back to a caller: every map read unwraps it.
@@ -771,7 +771,6 @@ public final class KeyValueArrHashed {
 
 	/** @return true when the caller must delegate to the map instead */
 	public boolean remove( Key key ) {
-		// a delete changes the slot layout the blind window was opened against
 		// a delete changes the slot layout the blind window was opened against
 		putBlind = false;
 		// and the index too: `compact` shifts every index the sidecar holds, so it is dropped rather than fixed up.

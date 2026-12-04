@@ -124,6 +124,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.parity.outputs.os) }}
         jdk: ${{ fromJSON(inputs.jdk) }}
+        jdk: ${{ fromJSON(inputs.jdk) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -160,7 +161,10 @@ jobs:
 
   perf:
     needs: [ warm, parity, verify ]
-    if: ${{ needs.parity.result == 'success' && needs.verify.result == 'success' }}
+    # An empty `gate` list expands the matrix to zero jobs. GitHub calls that a skipped job, and a skipped
+    # `needs` makes the whole run `failure` even though every job that did run passed - so a verify-only
+    # dispatch went red with nothing actually wrong. Guarding the list here is what makes that dispatch green.
+    if: ${{ needs.parity.result == 'success' && needs.verify.result == 'success' && inputs.gate != '[]' }}
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120

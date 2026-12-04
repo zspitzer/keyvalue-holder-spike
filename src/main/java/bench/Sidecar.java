@@ -114,7 +114,9 @@ public final class Sidecar {
 	void remove( int i ) {
 		int mask = slot.length - 1;
 		int pos = ( int ) hashes[ i ] & mask;
-		while ( true ) {
+		// Bounded like `insertSlot`: with a load factor below 1.0 an EMPTY slot is always reachable, so the bound only
+		// fires on a table that is all DEAD - where the unbounded probe would spin forever instead of failing.
+		for ( int steps = 0; steps <= mask; steps++ ) {
 			short idx = slot[ pos ];
 			if ( idx == EMPTY ) return;
 			if ( idx == i ) {

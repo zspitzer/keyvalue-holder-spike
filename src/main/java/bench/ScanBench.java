@@ -213,7 +213,6 @@ public class ScanBench {
 	/** Entries that were tombstoned, shuffled. A read of one of these is the probe-chain cost, not a storage cost. */
 	Key[] goneKeys;
 	/** Arm 3's table: next power of two at or above 2n, so the load factor stays at or below 0.5 at every size. */
-	/** Arm 3's table: next power of two at or above 2n, so the load factor stays at or below 0.5 at every size. */
 	private static int sidecarCapacity( int n ) {
 		return Sidecar.capacityFor( n, 0 );
 	}
