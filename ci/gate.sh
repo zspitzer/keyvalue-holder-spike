@@ -102,7 +102,26 @@ case "$GATE" in
 	# the allocation again. Keys are trial-scoped and the holder is never written, so `size` sweeps the occupancy
 	# the walk actually sees.
 	keys)    CELLS='ScanBench\.(keysBound|keysDstBound|keysDstTooSmall|keysEmptyBound|keysEmptyBare)$'; SWEEP=13,30,50 ;;
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|refill)" >&2; exit 1 ;;
+	# Phase 12 arm 3, branch leg. `armNull` and `phase2` are the same holder with and without the field, so the
+	# Phase 12 arm 3, branch leg. `armNull` is the reference class plus the pointer field, read through `get()` so
+	# the delta against `phase2` is the field and not a second method body; `armMixed` alternates the two shapes in
+	# one fork, which is the only cell that prices the deopted branch. Hits and misses both, and the sweep carries
+	# every size the port decision reads: 5 and 13 are the hot path, 50 is where the arm's margin opens up.
+	# Sharding walks the alternation at paren depth 0, so these are flat lists: a nested group makes every shard
+	# carry the rest of the set, which costs wall time without changing the cell set the proof checks.
+	arm3branch) CELLS='ScanBench\.(scanHitArmLive|scanMissArmLive|scanHitArmNull|scanMissArmNull|scanHitArmMixed|scanMissArmMixed|scanHitPhase2|scanMissPhase2)$'; SWEEP=5,13,50,64,256,1000 ;;
+	# Leg B's read, beside both baselines in one capture: the always-on floor index against the scan and against
+	# the bare sidecar, so the branch cost and the probe cost are read off the same run.
+	arm3floor)  CELLS='ScanBench\.(scanHitArmFloor|scanMissArmFloor|scanHitPhase2|scanMissPhase2|scanHitSidecar|scanMissSidecar)$'; SWEEP=5,13,50 ;;
+	# Construction. The crossover the phase-12 spec needs is here rather than in the read gate: `refillHolderBare`
+	# (recycled target, ordinary puts) against `populateHolderCursor` (recycled target, cursor fill) is the point
+	# where batch prefill stops paying, and the floor columns price what leg B trades the branch for.
+	arm3build) CELLS='PopulateBench\.(populate(HolderCursor|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
+	# Deletes. `deleteReinsertShuffled` is the honest one - the sequential cursor lets the predictor fold the
+	# probe. `removePhase2` rides along as today's cost, and the half-dead reads are the degradation a delete-heavy
+	# scope lives with.
+	arm3delete) CELLS='ScanBench\.(deleteReinsertSidecar|deleteReinsertShuffled|scanHalfDeadAlive|scanHalfDeadGone|scanMissSidecar|removePhase2)$'; SWEEP=50,128,512,1000 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|refill|arm3branch|arm3floor|arm3build|arm3delete)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
@@ -225,6 +244,106 @@ RC=${RC:-0}
 if ! grep -q 'bench\.' "$CAPTURE"; then
 	echo "::error::capture $CAPTURE has zero benchmark rows - the filter matched nothing"
 	echo "::error::cells=$CELLS  prefix=$PREFIX  shards=$SHARDS"
+	exit 1
+fi
+#
+# A count above zero is not enough either. r51's branch leg exited 0 with every n=5 and n=13 cell dead in
+# @Setup, and the only visible trace was eight stack traces buried in 105KB of capture - so the two rows the
+# port decision rested on did not exist while the leg reported success. JMH survives a failed setup method,
+# so `RC` never sees it. Assert the grid: one row per requested cell x sweep point.
+#
+# The expected count comes from the cell set that was *asked for*, never from the capture. Counting the
+# cell names the capture produced makes the check tautological - a cell that dies at every size vanishes
+# from both sides of the comparison and the grid still balances (measured, not assumed: a capture with one
+# cell stripped of two of its four sizes passed the first cut of this guard). So the expected set is
+# `$CELLS` un-parenthesised into names, or, for a shard, that shard's own slice of the alternation - which
+# is why this walks the same split the shard launcher walked, not the plain regex.
+SWEEP_N=$( tr ',' '\n' <<<"$SWEEP" | grep -c . )
+
+# `split_alt` is defined above for the shard launcher and is reused here: it prints the `|`-separated
+# alternatives of a regex's first group at paren depth 0, leaving nested groups intact.
+
+
+# `count_cells <regex>` prints how many benchmarks a cell set asks for. Walks the top-level alternation, then
+# multiplies through every nested group, because a gate's set is a product, not a list:
+# `PopulateBench\.(populate(a|b)|refill(c|d))$` asks for four cells even though the top level splits into two.
+# Only plain alternation groups occur in this file - no optional, counted or character-class groups - so the
+# cross product is the whole grammar. Everything up to the first `(` is class prefix, everything from the
+# matching `)` onward is suffix, and neither contributes.
+count_cells() {
+	# Everything up to the first '(' is the class prefix, from its matching ')' is the suffix; neither counts.
+	# Walk that group, splitting at depth-0 '|' and recursing into any alternative that still nests.
+	local re="$1" i=0 d=0 inner n=${#1}
+	while (( i < n )) && [ "${re:i:1}" != '(' ]; do (( i++ )); done
+	if (( i >= n )); then echo 1; return; fi
+	(( i++ ))
+	local start=$i
+	while (( i < n )); do
+		case "${re:i:1}" in
+			'(' ) (( d++ )) ;;
+			')' ) if (( d > 0 )); then (( d-- )); else break; fi ;;
+		esac
+		(( i++ ))
+	done
+	inner="${re:start:i-start}"
+	local total=0 depth=0 p="" c
+	for (( j=0; j<${#inner}; j++ )); do
+		c="${inner:j:1}"
+		case "$c" in
+			'(' ) (( depth++ )); p="$p$c" ;;
+			')' ) (( depth-- )); p="$p$c" ;;
+			'|' ) if (( depth == 0 )); then total=$(( total + $( count_cells "$p" ) )); p=""; else p="$p$c"; fi ;;
+			* ) p="$p$c" ;;
+		esac
+	done
+	[ -n "$p" ] && total=$(( total + $( count_cells "$p" ) ))
+	echo "$total"
+}
+
+GRID_OK=1
+expected_rows() {  # $1 = the regex a given java invocation actually ran
+	local want; want=$( count_cells "$1" )
+	echo $(( want * SWEEP_N ))
+}
+
+# `measured_rows <file>` prints how many distinct (cell, size) result rows a capture holds. The size column is
+# found by position rather than assumed: a ScanBench row carries a `seed` between the name and the size, a
+# PopulateBench row does not, so `$3` is the size on one and `avgt` on the other. Take the token before `avgt`
+# in both cases. The name class includes digits because `removePhase2` is a real cell.
+measured_rows() {
+	awk '/^(PopulateBench|ScanBench)\.[a-zA-Z0-9_]+ /{
+		for ( i=1; i<=NF; i++ ) if ( $i == "avgt" ) { print $1, $(i-1); break }
+	}' "$1" | sort -u | grep -c . || true
+}
+
+if [ "$SHARDS" -gt 1 ]; then
+	# a shard only ran its slice, so its expected count is that slice's width - recomputed the same way
+	# the launcher sliced it, from the same INNER split. A short capture here means a cell died in @Setup.
+	for (( i=0; i<SHARDS; i++ )) do
+		part="$OUT/$TAG-shard$i.txt"
+		[ -f "$part" ] || { echo "::error::shard $i produced no file at all"; GRID_OK=0; continue; }
+		got=$( measured_rows "$part" )
+		# the shard's own width is what it was handed; GROUP is the slice size, and the last shard may take
+		# fewer. Recompute from the same CELL_ARR/GROUP the launcher built rather than guessing.
+		sliced=$(( ${#CELL_ARR[@]} < (i+1)*GROUP ? ${#CELL_ARR[@]} : (i+1)*GROUP ))
+		sliced=$(( sliced - i*GROUP ))
+		want=$(( sliced * SWEEP_N ))
+		if [ "$got" -lt "$want" ]; then
+			echo "::error::$part measured $got cell/size rows, expected $want ($sliced cells x $SWEEP_N sizes)"
+			GRID_OK=0
+		fi
+	done
+else
+	want=$( expected_rows "$CELLS" )
+	got=$( measured_rows "$CAPTURE" )
+	if [ "$got" -lt "$want" ]; then
+		echo "::error::$CAPTURE measured $got cell/size rows, expected $want ($(( want / SWEEP_N )) cells x $SWEEP_N sizes)"
+		GRID_OK=0
+	fi
+fi
+if [ "$GRID_OK" = 0 ]; then
+	echo "::error::capture $CAPTURE is incomplete - RC=$RC does not cover a failed @Setup"
+	echo "::error::a short grid means a cell died in @Setup - grep for 'Exception' in the capture"
 	exit 1
 fi
 echo "done. RC=$RC  $CAPTURE"

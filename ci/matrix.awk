@@ -26,9 +26,14 @@
 
 BEGIN {
 	# Method suffix, in the order the columns print, and the label each one prints as.
-	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderStripped HolderEnsure HolderBulk ValidatedScan ValidatedTable TemplateCopy HolderCursor", suffix, " " )
-	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled stripped ensure bulk validatedScan validatedTable templateCopy cursor", lab, " " )
-	ntab   = split( "getHit getMiss putOverwrite delete populate populateLazy refill", tables, " " )
+	# Phase 12 arm suffixes are appended after the original 17 so every hard-coded arm index in
+	# ratioTables/prefillRatios/cursorRatios (1..17) keeps pointing at the same column.
+	narm   = split( "HolderBare HolderBound Hm HmSync Lhm LhmSync Chm HolderExact HolderExactBlind HolderExactToggled HolderStripped HolderEnsure HolderBulk ValidatedScan ValidatedTable TemplateCopy HolderCursor Phase2 Sidecar ArmLive ArmMixed ArmNull ArmFloor CursorSidecar CursorSidecarInterleaved FloorSidecarInterleaved ReinsertSidecar ReinsertShuffled Alive Gone", suffix, " " )
+	split( "bare bound Hm HmSync Lhm LhmSync CHM exact exactBlind toggled stripped ensure bulk validatedScan validatedTable templateCopy cursor phase2 sidecar armLive armMixed armNull armFloor cursorSidecar cursorSidecarIL floorSidecarIL reinsertSidecar reinsertShuffled alive gone", lab, " " )
+	# `scanHit`/`scanMiss` are ScanBench's phase-12 spellings of `getHit`/`getMiss`: the arm rows added a
+	# validated holder hop, so they are a different cell family and must not land in the ShapeBench tables.
+	# `removePhase2` is today's delete-and-replace, so it belongs in the `delete` table beside the arms.
+	ntab   = split( "getHit getMiss putOverwrite delete populate populateLazy refill scanHit scanMiss scanHalfDead remove", tables, " " )
 	leg    = label      # arm64 / x86 / mac / desktop - the caller knows, the capture does not
 	mode   = mode       # csv | md, default both
 	ratios = ratios     # "1" also prints a ratio block against the shipped shapes
@@ -52,18 +57,46 @@ BEGIN {
 # Only the final table is parsed: the per-fork Result blocks carry no parameter value, so a cell's
 # size would have to be reconstructed from the preceding "# Parameters:" header. The tail table
 # keeps the param on the same line as the score.
+#
+# Column POSITIONS are read from the `Benchmark  (seed)  (size)  Mode  Cnt  Score  Error  Units`
+# header rather than hard-coded at $2/$5/$7. A one-param bench puts `size` at $2; a two-param bench
+# (`ScanBench` takes `(seed, size)`) puts it at $3 and shifts Score to $6. Hard-coding made every
+# phase-12 ScanBench capture parse as an empty grid, and the `arm3*` cells are the two-param shape.
 # java on Windows writes CRLF; the tee'd banner is LF. Normalise before any field comparison, or every
 # tail row silently fails `$NF == "ns/op"` and the whole capture parses as empty.
 { sub( /\r$/, "", $0 ) }
+
+# The header names the params in order, so the ordinal of `(size)` gives its field offset. Params are
+# fields 2..n, so `size` sits at 1 + its index among them.
+/^Benchmark[ \t]+\(/ {
+	ncol = 0
+	for ( f = 2; f <= NF; f++ ) {
+		if ( $( f ) ~ /^\([^)]*\)$/ ) { ncol++; if ( $( f ) == "(size)" ) sizefield = f }
+		else { colcnt = f - 1; break }
+	}
+	next
+}
 
 /^[A-Za-z]+\.[A-Za-z]+/ && $NF == "ns/op" {
 	split( $1, nm, "." )
 	arm = armOf( nm[ 2 ] )
 	if ( arm == 0 ) next
-	if ( $5 + 0 <= 0 ) next
-	k = tableOf( nm[ 2 ] ) SUBSEP arm SUBSEP ( $2 + 0 )
-	s[ k ] = $5 + 0
-	b[ k ] = ( $6 == "±" ? $7 + 0 : 0 )
+	# `size` is the only param the tables key on; a bench that does not sweep it is not a grid row.
+	if ( sizefield == "" ) next
+	# `Score` is the field before `±`; the bar is the one after it. Deriving both from the header keeps
+	# a `-prof gc` row (`Score Error Units` shifts by one for the secondary GB/sec column) aligned.
+	scorefield = 0
+	for ( f = 2; f <= NF; f++ ) if ( $( f ) == "±" ) { scorefield = f - 1; barfield = f + 1; break }
+	if ( scorefield == 0 ) next
+	if ( $( scorefield ) + 0 <= 0 ) next
+	__t = tableOf( nm[ 2 ] )
+	k = __t SUBSEP arm SUBSEP ( $( sizefield ) + 0 )
+	s[ k ] = $( scorefield ) + 0
+	b[ k ] = ( barfield <= NF ? $( barfield ) + 0 : 0 )
+	# Recorded once per (table, arm) and per table, so the markdown block can print only the columns and
+	# tables this capture actually measured without re-sweeping `s`.
+	tableUsed[ __t ] = 1
+	colIn[ __t SUBSEP arm ] = 1
 }
 
 # Allocation is deliberately not reported here. `-prof gc` stays off the grid leg, so every grid
@@ -99,21 +132,27 @@ END {
 			round, sweepList(), forkline, shards
 		print "ns/op at 1 decimal · `*` = error bar >= 5% of the score, so that row is directional · `-` = no cell"
 		print ""
+		# Print only the tables this capture actually measured. A leg runs one cell family; printing the
+		# other eight as all-dash grids buries the one table that has data. The `>` note below still
+		# names partial holes inside a table that does print.
 		for ( t = 1; t <= ntab; t++ ) {
-			if ( t > 1 ) printf "\n### %s\n\n", tables[ t ]
-			print head()
+			if ( !tableHasRows( tables[ t ] ) ) continue
+			shown++
+			printf "\n### %s\n\n", tables[ t ]
+			print headFor( tables[ t ] )
 			for ( i = 1; i <= nsweep; i++ ) {
 				line = sizes[ i ]
-				for ( a = 1; a <= narm; a++ ) line = line " | " fmt( tables[ t ], a, sizes[ i ] )
+				for ( a = 1; a <= narm; a++ ) if ( colIn[ tables[ t ] SUBSEP a ] ) line = line " | " fmt( tables[ t ], a, sizes[ i ] )
 				print "|" line " |"
 			}
 
 			# A column is only missing in *this* table, so the note names the table it belongs to.
 			gone = ""
-			for ( a = 1; a <= narm; a++ ) if ( ( tables[ t ] SUBSEP a ) in holes )
+			for ( a = 1; a <= narm; a++ ) if ( colIn[ tables[ t ] SUBSEP a ] && ( ( tables[ t ] SUBSEP a ) in holes ) )
 				gone = gone ( gone ? ", " : "" ) holes[ tables[ t ] SUBSEP a ]
 			if ( gone != "" ) printf "\n> no rows in this capture for: %s\n", gone
 		}
+		if ( shown == 0 ) print "_no grid rows in this capture_"
 		# Prefill ratios, printed only for tables that carry a presized `Hm` row. Every phase 9 claim
 		# is stated against presized Hm, not against the synced shapes `ratioTables` uses, so without
 		# this a CI capture of `populatePresize` quotes ns that cannot be read as a verdict.
@@ -132,16 +171,18 @@ END {
 # ShapeBench or PopulateBench never silently lands in these tables.
 function armOf( name,   i, tail ) {
 	tail = name
-	sub( /^(getHit|getMiss|putOverwrite|delete|populateLazy|populate|refill)/, "", tail )
+	sub( /^(getHit|getMiss|putOverwrite|delete|populateLazy|populate|refill|scanHit|scanMiss|scanHalfDead|remove)/, "", tail )
 	for ( i = 1; i <= narm; i++ ) if ( suffix[ i ] == tail ) return i
 	return 0
 }
-
+# `scanHalfDead*` is the tombstone-degradation pair from `gate arm3delete`: it has no Hit/Miss
+# prefix of its own, so it needs an explicit alternative or every row silently maps to 0.
+#
 # The table a method belongs to, taken off the same prefix armOf() strips: getHit, getMiss,
 # putOverwrite, delete. Keying by table rather than by method is what lets one capture holding two
 # tables print as two tables.
 function tableOf( name ) {
-	if ( match( name, /^(getHit|getMiss|putOverwrite|delete|populateLazy|populate|refill)/ ) ) return substr( name, RSTART, RLENGTH )
+	if ( match( name, /^(getHit|getMiss|putOverwrite|delete|populateLazy|populate|refill|scanHit|scanMiss|scanHalfDead|remove)/ ) ) return substr( name, RSTART, RLENGTH )
 	return ""
 }
 
@@ -158,14 +199,19 @@ function fmt( t, a, n,   k, v ) {
 	return sprintf( "%.1f", v )
 }
 
-# Built from lab[] so the header cannot drift from the column list.
-# Built from lab[] so the header cannot drift from the column list.
-function head(   i, h, sp ) {
+# Only the columns that have a row in this table. The full 30-arm axis is kept for the CSV, but a
+# markdown table that is 30 columns wide and 3 columns full is unreadable - and a CI leg only ever
+# populates one cell family, so the rest is guaranteed empty.
+function headFor( t,   i, h, sp ) {
 	h = "| n"; sp = "| --:"
-	for ( i = 1; i <= narm; i++ ) { h = h " | " lab[ i ]; sp = sp " | --:" }
+	for ( i = 1; i <= narm; i++ ) if ( colIn[ t SUBSEP i ] ) { h = h " | " lab[ i ]; sp = sp " | --:" }
 	return h " |\n" sp " |"
 }
 
+function tableHasRows( t ) { return ( t in tableUsed ) }
+
+# `tableUsed` / `colIn` are filled from the parsed rows in the record rule above, so the markdown
+# block can answer "does this table have anything" and "which columns" without a second sweep of `s`.
 function sweepList(   i, out ) {
 	out = ""
 	for ( i = 1; i <= nsweep; i++ ) out = out ( i > 1 ? "," : "" ) sizes[ i ]

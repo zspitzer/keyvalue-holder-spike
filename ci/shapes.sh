@@ -26,6 +26,7 @@
 #
 #   ci/shapes.sh quick    # -f 1 -wi 2 -i 3 -w 300ms -r 300ms  (~4 min for the hit sweep)
 #   ci/shapes.sh full     # -f 2 -wi 3 -i 5 -w 500ms -r 500ms
+#   ci/shapes.sh ceiling  # -f 3 -wi 3 -i 5, hits and misses only, up to n=1000 - the phase-12 read-ceiling leg
 #   ci/shapes.sh put      # quick, put cells only
 #   ci/shapes.sh get      # quick, hit AND miss at every n
 #   ci/shapes.sh miss     # quick, miss cells only
@@ -35,23 +36,32 @@ set -euo pipefail
 
 MODE="${1:-quick}"
 JAR="${JAR:-target/benchmarks.jar}"
-SWEEP="${SWEEP:-13,30,50,64,128,256,500,1000}"
+# Two sweeps. BASE is the shape comparison as it has always run; CEILING is the phase-12 read-ceiling leg, which
+# needs 512 and wants no write cells. SWEEP is honoured as an explicit override in both, so an env-supplied sweep
+# still wins over either default.
+BASE_SWEEP="${BASE_SWEEP:-13,30,50,64,128,256,500,1000}"
+CEILING_SWEEP="${CEILING_SWEEP:-13,30,50,64,128,256,512,1000}"
+SWEEP="${SWEEP:-}"
 JVM_FLAGS="${JVM_FLAGS:-}"
 
-GET='scan(Hit|Miss)(Phase2|Linked|Regular|Chm)$'
-MISS='scanMiss(Phase2|Linked|Regular|Chm)$'
+GET='scan(Hit|Miss)(Phase2|Linked|Regular|Chm|Hm|Converted)$'
+MISS='scanMiss(Phase2|Linked|Regular|Chm|Hm|Converted)$'
 EMPTY='(miss(Bare|Empty(Phase2|Linked|Regular|Chm))|put(Bare|Empty(Phase2|Linked|Regular|Chm)))$'
 PUT='put(Phase2|Linked|Regular|Chm)$'
 
 case "$MODE" in
 	quick) F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.($GET|$PUT)" ;;
 	full)  F=2; WI=3; I=5; W=500ms; R=500ms; CELLS="ScanBench.($GET|$PUT)" ;;
+	# Reads only, at -f 3. Phase 12's cost question is whether a large-n read shape beats the scan, so this leg drops
+	# the write cells and adds 512; both JDKs and hit AND miss are required, because a miss walks all n slots.
+	ceiling) F=3; WI=3; I=5; W=500ms; R=500ms; CELLS="ScanBench.$GET" ;;
 	put)   F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$PUT" ;;
 	get)   F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$GET" ;;
 	miss)  F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$MISS" ;;
 	empty) F=1; WI=2; I=3; W=300ms; R=300ms; CELLS="ScanBench.$EMPTY"; NO_SIZE=1 ;;
-	*)     echo "unknown mode '$MODE' (quick|full|put|get|miss|empty)" >&2; exit 1 ;;
+	*)     echo "unknown mode '$MODE' (quick|full|ceiling|put|get|miss|empty)" >&2; exit 1 ;;
 esac
+SWEEP="${SWEEP:-$BASE_SWEEP}"
 
 if [ ! -f "$JAR" ]; then
 	echo "no $JAR - run 'mvn -B -q -DskipTests package' first" >&2
