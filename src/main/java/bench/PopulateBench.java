@@ -502,10 +502,33 @@ public class PopulateBench {
 	}
 
 	/**
+	 * The cold holder baseline: a fresh `KeyValueArrHashed` filled by the cursor, no sidecar.
+	 * {@link #populateHolderCursor} and every other build cell in this leg reuse `borrowed`, so the floor cell's
+	 * fresh-holder allocation had no same-pooling comparator - floor vs cursor cold was allocating-vs-probing.
+	 * floor - this is the always-on index's real cold cost.
+	 */
+	@Benchmark
+	public Object populateHolderCold() {
+		KeyValueArrHashed a = new KeyValueArrHashed( size );
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			hs[ i ] = k.h64();
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+		}
+		a.endBulk( x, size );
+		return a;
+	}
+
+	/**
 	 * Leg B's construction, cold: the same interleaved fill as {@link #populateCursorSidecarInterleaved}, against a
 	 * floor-capacity table ({@code FLOOR_SLOTS}) instead of one sized to {@code 2n}. The question is whether an
 	 * always-on index costs more to allocate than it saves on the read - the {@code alloc.rate.norm} row is the
-	 * answer, since a floor table at n=5 is the arm's whole per-scope garbage.
+	 * answer, since a floor table at n=5 is the arm's whole per-scope garbage. Compare against
+	 * {@link #populateHolderCold}, not against the pooled cursor cells.
 	 */
 	@Benchmark
 	public Object populateFloorSidecarInterleaved() {

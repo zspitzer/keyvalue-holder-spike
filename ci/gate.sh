@@ -116,7 +116,7 @@ case "$GATE" in
 	# Construction. The crossover the phase-12 spec needs is here rather than in the read gate: `refillHolderBare`
 	# (recycled target, ordinary puts) against `populateHolderCursor` (recycled target, cursor fill) is the point
 	# where batch prefill stops paying, and the floor columns price what leg B trades the branch for.
-	arm3build) CELLS='PopulateBench\.(populate(HolderCursor|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
+	arm3build) CELLS='PopulateBench\.(populate(HolderCursor|HolderCold|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
 	# Deletes. `deleteReinsertShuffled` is the honest one - the sequential cursor lets the predictor fold the
 	# probe. `removePhase2` rides along as today's cost, and the half-dead reads are the degradation a delete-heavy
 	# scope lives with.
