@@ -36,7 +36,7 @@ chmod +x "$STUB/java"
 java -jar target/benchmarks.jar -l 2>/dev/null | grep -oE 'bench\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+' | sort -u > "$CELLS_LIST"
 echo "cells on the jar: $(wc -l < "$CELLS_LIST")"
 
-GATES='stride2 mask miss overwrite shape bound100 converted delete empty keys populate populateLazy populatePresize populateThesis refill arm3branch arm3floor arm3build arm3flat arm3unbound arm3delete'
+GATES='stride2 mask miss overwrite shape bound100 converted delete empty keys populate populateLazy populatePresize populateThesis refill arm3branch arm3floor arm3build arm3unbound arm3delete'
 fail=0
 
 for GATE in $GATES; do

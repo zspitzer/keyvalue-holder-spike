@@ -48,12 +48,6 @@ public final class Sidecar {
 		}
 	}
 
-	/** Allocate and empty-fill a slot array. The arm's whole allocation, in both shapes. */
-	static short[] newSlots( int capacity ) {
-		short[] slot = new short[ capacity ];
-		java.util.Arrays.fill( slot, EMPTY );
-		return slot;
-	}
 	/** Insert entry {@code i} into {@code slot}, probing from {@code hash}. Assumes no duplicate key. */
 	static void insertSlot( short[] slot, long[] hashes, int i, int mask ) {
 		int pos = ( int ) hashes[ i ] & mask;

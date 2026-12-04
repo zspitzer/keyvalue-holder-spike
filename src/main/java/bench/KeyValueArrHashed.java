@@ -59,10 +59,6 @@ public final class KeyValueArrHashed {
 		// does not mirror itself into it, so a read can never see a stale entry: the index is valid only while the
 		// snapshot it was built over is unchanged. Not ported.
 		Sidecar sidecar;
-		// SPIKE ONLY - open question 4: the same index flattened onto the Holder, published when `-Dkv.flatIndex=true`.
-		// Volatile so a publish of a filled array orders the fills ahead of it; the seqlock epoch then covers the pair
-		// state and the index together, which is the correctness question this shape exists to answer. Not ported.
-		volatile short[] flatSlot;
 		volatile int count;
 		volatile int epoch;         // even = stable, odd = a write is in flight
 
@@ -95,9 +91,6 @@ public final class KeyValueArrHashed {
 
 	/** jcstress negative control: reads skip the epoch re-validation. Don't port. */
 	static final boolean NO_VALIDATE = Boolean.getBoolean( "kv.novalidate" );
-
-	/** SPIKE ONLY - open question 4: put the arm's index on the Holder instead of on a separate {@code Sidecar}. */
-	static final boolean FLAT_INDEX = Boolean.getBoolean( "kv.flatIndex" );
 
 	// SPIKE ONLY - the shipped holder has no override, the floor is a constant
 
@@ -209,24 +202,14 @@ public final class KeyValueArrHashed {
 	}
 
 	/**
-	 * SPIKE ONLY - build arm 3's index over the current snapshot and publish it on the holder. Under
-	 * {@code -Dkv.flatIndex=true} the index is a {@code short[]} on the Holder itself rather than a {@code Sidecar}
-	 * object, so the read runs {@code Sidecar.probe} on three Holder fields instead of chasing a pointer. Not ported.
+	 * SPIKE ONLY - build arm 3's index over the current snapshot and publish it on the holder. Not ported.
 	 *
-	 * <p>Neither shape bumps the epoch, so a reader that loads the index after a write can pair it with a fresh epoch
-	 * and answer from a snapshot the write already invalidated. The gates attach with no writer running, so they do
-	 * not catch it; it is why this shape is a spike and not a port.
+	 * <p>The publish does not bump the epoch, so a reader that loads the index after a write can pair it with a fresh
+	 * epoch and answer from a snapshot the write already invalidated. The gates attach with no writer running, so they
+	 * do not catch it; it is why this shape is a spike and not a port.
 	 */
 	void attachSidecar( int capacity ) {
 		Holder x = h;
-		if ( FLAT_INDEX ) {
-			long[] hs = x.hashes;
-			short[] slot = Sidecar.newSlots( capacity );
-			int mask = slot.length - 1;
-			for ( int i = 0; i < x.count; i++ ) Sidecar.insertSlot( slot, hs, i, mask );
-			x.flatSlot = slot;
-			return;
-		}
 		x.sidecar = Sidecar.build( x.data, x.hashes, x.count, capacity );
 	}
 
@@ -239,11 +222,6 @@ public final class KeyValueArrHashed {
 		Holder x = h;
 		if ( x.map != null ) return mapRead( x.map, key );
 		long targetHash = key.h64();
-		short[] slot = x.flatSlot;
-		if ( slot != null ) {
-			if ( !synced ) return Sidecar.probe( slot, x.hashes, x.data, key, targetHash );
-			return getArmFlatBound( key, targetHash );
-		}
 		Sidecar s = x.sidecar;
 		if ( s != null && !synced ) return s.get( key, targetHash );
 		if ( !synced ) return scanSmall( x.hashes, x.data, x.count, targetHash, key );
@@ -271,34 +249,9 @@ public final class KeyValueArrHashed {
 		}
 		return readUnderLock( key, targetHash );
 	}
-
-	/** The flat arm read: the same loop as {@code getArmBound} against the Holder's own arrays, no pointer chase. */
-	private Object getArmFlatBound( Key key, long targetHash ) {
-		for ( int spin = 0; spin < 64; spin++ ) {
-			Holder x = h;
-			if ( x.map != null ) return mapRead( x.map, key );
-			int e = (int) EPOCH.getAcquire( x );
-			if ( ( e & 1 ) != 0 ) {
-				Thread.onSpinWait();
-				continue;
-			}
-			if ( x.count == 0 ) return NOT_FOUND;
-			short[] slot = x.flatSlot;
-			Object found = slot != null ? Sidecar.probe( slot, x.hashes, x.data, key, targetHash )
-				: scanBound( x.hashes, x.data, x.count, targetHash, key );
-			VarHandle.acquireFence();
-			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return found;
-		}
-		return readUnderLock( key, targetHash );
-	}
-
-	/**
-	 * SPIKE ONLY - drop whichever index shape the holder carries. The two shapes are separate fields so a single
-	 * dispatch can carry both, and a write must not leave either one describing arrays it no longer matches.
-	 */
+	/** SPIKE ONLY - drop the index. A write that does not mirror itself into it would leave it describing pairs it no longer matches. */
 	private static void dropIndex( Holder x ) {
 		x.sidecar = null;
-		x.flatSlot = null;
 	}
 
 	/** The validated scan, a copy of {@code getBound}'s loop body: `getBound` stays untouched so its baseline is still the one every earlier round quoted. */
@@ -318,9 +271,9 @@ public final class KeyValueArrHashed {
 		return h.sidecar;
 	}
 
-	/** @return true when either index shape is published. Gate-visible: a write must have dropped both. */
+	/** @return true when the index is published. Gate-visible: a write must have dropped it. */
 	boolean hasIndex() {
-		return h.sidecar != null || h.flatSlot != null;
+		return h.sidecar != null;
 	}
 
 	/** @return the value for the key, or {@code NOT_FOUND}; a converted holder answers through its map */

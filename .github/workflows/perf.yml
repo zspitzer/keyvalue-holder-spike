@@ -24,7 +24,7 @@ on:
         type: string
         default: '["25", "27"]'
       gate:
-        description: 'gate arms as a JSON array. Valid: stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3flat|arm3unbound|arm3delete'
+        description: 'gate arms as a JSON array. Valid: stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete'
         type: string
         default: '["populatePresize", "populateThesis", "refill"]'
       tier:
@@ -109,11 +109,9 @@ jobs:
           echo "os=$os" >> "$GITHUB_OUTPUT"
           echo "runners: $os"
 
-  # The correctness gates, in CI. They have never run here: `bench.Verify` was local-only, which is fine while the
-  # arm is a shape nobody is proposing to ship, and not fine for open question 4 - the flat index moves index state
-  # onto the object the seqlock guards, so "can one epoch cover both" is a correctness question, not a speed one.
-  # Both shapes are gated because `-Dkv.flatIndex` is a folded static final: a fork that only ever sees the shipped
-  # shape never compiles the flat read, so a green default run says nothing about the flat one.
+  # The correctness gates, in CI. They had never run here: `bench.Verify` was local-only, which was fine while the
+  # arm was a shape nobody was proposing to ship and not fine once it was. One invocation, because the holder now has
+  # exactly one index shape - the flat variant was retired in favour of the sidecar and is written up in the spec.
   verify:
     needs: [ warm, parity ]
     if: ${{ needs.parity.result == 'success' }}
@@ -147,15 +145,10 @@ jobs:
           set -euo pipefail
           bash ci/prove-sharding.sh
 
-      - name: gates - shipped shape
+      - name: gates
         run: |
           set -euo pipefail
           java -cp target/benchmarks.jar bench.Verify
-
-      - name: gates - flat index (-Dkv.flatIndex=true)
-        run: |
-          set -euo pipefail
-          java -Dkv.flatIndex=true -cp target/benchmarks.jar bench.Verify
 
 
   perf:

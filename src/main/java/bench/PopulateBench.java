@@ -557,71 +557,6 @@ public class PopulateBench {
 	}
 
 	/**
-	 * Open question 4's cold construction: {@link #populateHolderCold} plus a {@code short[]} index published on the
-	 * Holder rather than on a {@code Sidecar} object, fused into the same fill loop. The delta against
-	 * {@code populateHolderCold} is the flat index's cold cost; the delta against
-	 * {@link #populateCursorSidecarInterleaved} is the object and the two snapshot stores the flat shape does not pay.
-	 */
-	@Benchmark
-	public Object populateFlatCold() {
-		KeyValueArrHashed a = new KeyValueArrHashed( size );
-		KeyValueArrHashed.Holder x = a.beginBulk( size );
-		long[] hs = x.hashes;
-		Object[] d = x.data;
-		short[] slot = Sidecar.newSlots( sidecarCapacity( size ) );
-		int mask = slot.length - 1;
-		for ( int i = 0; i < size; i++ ) {
-			Key k = keys[ i ];
-			long h = k.h64();
-			hs[ i ] = h;
-			d[ i * 2 ] = k;
-			d[ i * 2 + 1 ] = SHARED_VALUE;
-			int pos = ( int ) h & mask;
-			while ( slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
-			slot[ pos ] = ( short ) i;
-		}
-		a.endBulk( x, size );
-		// Published after the count, exactly as `refillCursorSidecarInterleavedPublishing` does it: an index that
-		// describes entries the reader has not yet been told about is a correctness bug, not a speed question.
-		x.flatSlot = slot;
-		return a;
-	}
-
-	/**
-	 * The flat shape's pooled cycle: {@link #refillCursorSidecarInterleaved} with the slots living on the Holder, so
-	 * there is no object to allocate and no snapshot pair to re-point - the flat shape has no stale-reference hazard
-	 * to guard against, because the arrays it indexes are the holder's own.
-	 */
-	@Benchmark
-	public Object refillFlatInterleaved() {
-		KeyValueArrHashed a = borrowed;
-		a.reset();
-		// reset() drops the index today, but this cell must not depend on that: it reuses a pooled slot array over
-		// the holder's own arrays, so a stale `flatSlot` left by the previous cycle would answer from a snapshot
-		// this one never built. Clear it here rather than inheriting the guarantee from a different method.
-		a.snapshot().flatSlot = null;
-		KeyValueArrHashed.Holder x = a.beginBulk( size );
-		long[] hs = x.hashes;
-		Object[] d = x.data;
-		short[] slot = pooledFlatSlots;
-		java.util.Arrays.fill( slot, Sidecar.EMPTY );
-		int mask = slot.length - 1;
-		for ( int i = 0; i < size; i++ ) {
-			Key k = keys[ i ];
-			long h = k.h64();
-			hs[ i ] = h;
-			d[ i * 2 ] = k;
-			d[ i * 2 + 1 ] = SHARED_VALUE;
-			int pos = ( int ) h & mask;
-			while ( slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
-			slot[ pos ] = ( short ) i;
-		}
-		a.endBulk( x, size );
-		x.flatSlot = slot;
-		return a;
-	}
-
-	/**
 	 * Leg B's construction, cold: the same interleaved fill as {@link #populateCursorSidecarInterleaved}, against a
 	 * floor-capacity table ({@code FLOOR_SLOTS}) instead of one sized to {@code 2n}. The question is whether an
 	 * always-on index costs more to allocate than it saves on the read - the {@code alloc.rate.norm} row is the
@@ -702,8 +637,6 @@ public class PopulateBench {
 	private Sidecar pooledCursorSidecar;
 	/** Leg B's pooled target at the floor capacity, beside {@link #pooledCursorSidecar} at the exact one. */
 	private Sidecar pooledFloorSidecar;
-	/** Open question 4: the flat shape's pooled slot array, beside {@link #pooledCursorSidecar} - same capacity, no object. */
-	private short[] pooledFlatSlots;
 
 	private KeyValueArrHashed borrowed;
 	private Map<Key, Object> borrowedLhm;
@@ -742,8 +675,6 @@ public class PopulateBench {
 		// references are the ones the op will re-point. Building after reset would seed every slot from a zero hash.
 		pooledCursorSidecar = Sidecar.build( borrowed.snapshot().data, borrowed.snapshot().hashes, size, sidecarCapacity( size ) );
 		pooledFloorSidecar = Sidecar.build( borrowed.snapshot().data, borrowed.snapshot().hashes, size, Sidecar.capacityFor( size, FLOOR_SLOTS ) );
-		// The flat shape's pooled target: one array, sized by the arm's own capacity rule, retained across reset().
-		pooledFlatSlots = Sidecar.newSlots( sidecarCapacity( size ) );
 
 	}
 
