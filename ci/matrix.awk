@@ -221,25 +221,65 @@ function sweepList(   i, out ) {
 # Ratios against the two shapes a scope actually has to use today: synchronizedMap(HashMap) is what
 # `local` binds into, synchronizedMap(LinkedHashMap) is what `arguments` binds into. Both holder
 # columns are shown because the whole claim is publication cost, which is the gap between them.
-function ratioTables(   t, i, k, den, line, d ) {
+function ratioTables(   t, i, k, den, line, d, any ) {
+	# Same guard prefillRatios() applies. A leg runs one cell family, and the synced `Hm`/`Lhm` shapes live in
+	# a different family, so on a phase-12 capture every table here had a denominator and numerator missing.
+	# The loop printed eleven all-dash grids beside the two tables `r58` actually measured, which reads like a
+	# measured grid full of holes rather than a leg that never ran those cells. A table prints only when some
+	# size carries BOTH a denominator and a numerator row; the block prints only when no table would.
+	any = 0
+	for ( t = 1; t <= ntab; t++ ) {
+		for ( i = 1; i <= nsweep; i++ ) {
+			if ( ratioTableHasPair( tables[ t ] ) ) { any = 1; break }
+		}
+		if ( any ) break
+	}
+	if ( !any ) return
+
 	print ""
 	print "### ratio vs the shipped shapes (same capture, so the host cancels out)"
 	print ""
 	print "lower than 1.00x means the holder is faster. Two decimals on purpose: that digit is the decision."
 	print ""
 	for ( t = 1; t <= ntab; t++ ) {
+		if ( !ratioTableHasPair( tables[ t ] ) ) continue
 		printf "\n| %s | bare/HmSync | bound/HmSync | bound/LhmSync |\n", tables[ t ]
 		printf "| --: | --: | --: | --: |\n"
 		for ( i = 1; i <= nsweep; i++ ) {
 			line = sizes[ i ]
 			for ( d = 1; d <= 3; d++ ) {
-				den = s[ tables[ t ] SUBSEP ( d == 3 ? 6 : 4 ) SUBSEP sizes[ i ] ]
-				k   = tables[ t ] SUBSEP ( d == 1 ? 1 : 2 ) SUBSEP sizes[ i ]
-				line = line " | " ( ( den > 0 && k in s ) ? sprintf( "%.2f", s[ k ] / den ) : "-" )
+				# Column 3 is `bound/LhmSync` and columns 1-2 are `*/HmSync`; the denominators are fixed per
+				# column, exactly as before. The guard above only decides whether the TABLE prints, not which
+				# denominator a column uses - that is what makes a partial-denominator leg show its real gap
+				# in one column and dashes in the other instead of inventing a ratio.
+				line = line " | " ratioCell( tables[ t ], sizes[ i ], d )
 			}
 			print "|" line " |"
 		}
 	}
+}
+
+# The column `d` of ratioTables(): 1=bare/HmSync, 2=bound/HmSync, 3=bound/LhmSync. Denominators are fixed
+# per column (arm 4 = HmSync, arm 6 = LhmSync) so a table's three columns stay comparable with every other
+# capture in the corpus; the caller has already ruled out the table having no pair at all.
+function ratioCell( t, n, d,   num, den ) {
+	num = d == 1 ? 1 : 2
+	den = d == 3 ? 6 : 4
+	if ( !( ( t SUBSEP num SUBSEP n ) in s ) ) return "-"
+	if ( s[ t SUBSEP den SUBSEP n ] <= 0 ) return "-"
+	return sprintf( "%.2f", s[ t SUBSEP num SUBSEP n ] / s[ t SUBSEP den SUBSEP n ] )
+}
+
+# True if the table has at least one size with BOTH a denominator row (4=HmSync, 6=LhmSync) and a
+# numerator row (1=bare, 2=bound). Split into booleans because awk's tokenizer ends a statement at a
+# newline once an `if`'s condition paren closes, so a `&&` continued onto the next line is a parse error.
+function ratioTableHasPair( t,   i, den, num ) {
+	for ( i = 1; i <= nsweep; i++ ) {
+		den = s[ t SUBSEP 4 SUBSEP sizes[ i ] ] > 0 || s[ t SUBSEP 6 SUBSEP sizes[ i ] ] > 0
+		num = s[ t SUBSEP 1 SUBSEP sizes[ i ] ] > 0 || s[ t SUBSEP 2 SUBSEP sizes[ i ] ] > 0
+		if ( den && num ) return 1
+	}
+	return 0
 }
 
 # The presized-`Hm` denominator is the only map comparison phase 10 has to beat, and the two
