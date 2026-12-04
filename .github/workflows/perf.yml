@@ -46,13 +46,13 @@ on:
       superword:
         description: 'Disable C2 SuperWord in the measurement fork (the scan A/B)'
         type: choice
-        options: [ on, off ]
-        default: on
+        options: [ "on", "off" ]
+        default: "on"
       maxvector:
         description: 'Cap MaxVectorSize in the measurement fork (the width probe)'
         type: choice
-        options: [ default, 16 ]
-        default: default
+        options: [ "default", "16" ]
+        default: "default"
       knobs:
         # Reaches the fork through JVM_FLAGS, so a dispatch measures the shape the round recorded
         # rather than the shipped one. Blank means shipped.
