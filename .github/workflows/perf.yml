@@ -124,7 +124,6 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.parity.outputs.os) }}
         jdk: ${{ fromJSON(inputs.jdk) }}
-        jdk: ${{ fromJSON(inputs.jdk) }}
 
     steps:
       - uses: actions/checkout@v7
