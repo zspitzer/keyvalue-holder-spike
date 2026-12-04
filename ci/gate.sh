@@ -132,7 +132,6 @@ case "$GATE" in
 	# cell against the same unbound scan baseline.
 	arm3flat)   CELLS='PopulateBench\.(populate(HolderCold|FlatCold)|refill(CursorSidecarInterleaved|CursorSidecarInterleavedPublishing|FlatInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
 
-
 	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3flat|arm3unbound|arm3delete)" >&2; exit 1 ;;
 esac
 

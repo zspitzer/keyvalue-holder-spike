@@ -208,11 +208,14 @@ public final class KeyValueArrHashed {
 		return h;
 	}
 
-	/** SPIKE ONLY - build arm 3's index over the current snapshot and publish it on the holder. Not ported. */
 	/**
 	 * SPIKE ONLY - build arm 3's index over the current snapshot and publish it on the holder. Under
 	 * {@code -Dkv.flatIndex=true} the index is a {@code short[]} on the Holder itself rather than a {@code Sidecar}
 	 * object, so the read runs {@code Sidecar.probe} on three Holder fields instead of chasing a pointer. Not ported.
+	 *
+	 * <p>Neither shape bumps the epoch, so a reader that loads the index after a write can pair it with a fresh epoch
+	 * and answer from a snapshot the write already invalidated. The gates attach with no writer running, so they do
+	 * not catch it; it is why this shape is a spike and not a port.
 	 */
 	void attachSidecar( int capacity ) {
 		Holder x = h;
@@ -232,11 +235,6 @@ public final class KeyValueArrHashed {
 	 * seqlock loop {@code getBound} runs, because a reader that loaded an index before a compaction would otherwise
 	 * answer another key's value - the failure {@code Verify.sidecarUnderContention} exists to catch.
 	 */
-	/**
-	 * SPIKE ONLY - arm 3's read: {@code get()} with the index consulted ahead of the scan. The synced path is the same
-	 * seqlock loop {@code getBound} runs, because a reader that loaded an index before a compaction would otherwise
-	 * answer another key's value - the failure {@code Verify.sidecarUnderContention} exists to catch.
-	 */
 	Object getArm( Key key ) {
 		Holder x = h;
 		if ( x.map != null ) return mapRead( x.map, key );
@@ -244,7 +242,7 @@ public final class KeyValueArrHashed {
 		short[] slot = x.flatSlot;
 		if ( slot != null ) {
 			if ( !synced ) return Sidecar.probe( slot, x.hashes, x.data, key, targetHash );
-			return getArmFlatBound( x, key, targetHash );
+			return getArmFlatBound( key, targetHash );
 		}
 		Sidecar s = x.sidecar;
 		if ( s != null && !synced ) return s.get( key, targetHash );
@@ -275,9 +273,9 @@ public final class KeyValueArrHashed {
 	}
 
 	/** The flat arm read: the same loop as {@code getArmBound} against the Holder's own arrays, no pointer chase. */
-	private Object getArmFlatBound( Holder x, Key key, long targetHash ) {
+	private Object getArmFlatBound( Key key, long targetHash ) {
 		for ( int spin = 0; spin < 64; spin++ ) {
-			x = h;
+			Holder x = h;
 			if ( x.map != null ) return mapRead( x.map, key );
 			int e = (int) EPOCH.getAcquire( x );
 			if ( ( e & 1 ) != 0 ) {
@@ -324,7 +322,6 @@ public final class KeyValueArrHashed {
 	boolean hasIndex() {
 		return h.sidecar != null || h.flatSlot != null;
 	}
-
 
 	/** @return the value for the key, or {@code NOT_FOUND}; a converted holder answers through its map */
 	public Object get( Key key ) {

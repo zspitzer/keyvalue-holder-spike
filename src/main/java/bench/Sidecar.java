@@ -54,8 +54,6 @@ public final class Sidecar {
 		java.util.Arrays.fill( slot, EMPTY );
 		return slot;
 	}
-
-
 	/** Insert entry {@code i} into {@code slot}, probing from {@code hash}. Assumes no duplicate key. */
 	static void insertSlot( short[] slot, long[] hashes, int i, int mask ) {
 		int pos = ( int ) hashes[ i ] & mask;

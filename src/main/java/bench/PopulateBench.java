@@ -596,6 +596,10 @@ public class PopulateBench {
 	public Object refillFlatInterleaved() {
 		KeyValueArrHashed a = borrowed;
 		a.reset();
+		// reset() drops the index today, but this cell must not depend on that: it reuses a pooled slot array over
+		// the holder's own arrays, so a stale `flatSlot` left by the previous cycle would answer from a snapshot
+		// this one never built. Clear it here rather than inheriting the guarantee from a different method.
+		a.snapshot().flatSlot = null;
 		KeyValueArrHashed.Holder x = a.beginBulk( size );
 		long[] hs = x.hashes;
 		Object[] d = x.data;
@@ -616,7 +620,6 @@ public class PopulateBench {
 		x.flatSlot = slot;
 		return a;
 	}
-
 
 	/**
 	 * Leg B's construction, cold: the same interleaved fill as {@link #populateCursorSidecarInterleaved}, against a
