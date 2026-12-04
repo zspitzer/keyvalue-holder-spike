@@ -58,6 +58,7 @@ on:
         # rather than the shipped one. Blank means shipped.
         description: 'Sysprops for every fork, e.g. -Dkv.plainHolds=true'
         type: string
+        default: ''
       shards:
         # auto preserves the historical default. `1` exists for the small-n arms: a delta measured under
         # 4-way JVM contention on a 4-core runner is a delta the runner invented, not one the shape has.
@@ -65,8 +66,6 @@ on:
         type: choice
         options: [ auto, 1, 2, 4 ]
         default: auto
-      knobs:
-        default: ''
 
 jobs:
   # Populate ~/.m2 once so the matrix legs restore a cache instead of all hitting Maven Central at
