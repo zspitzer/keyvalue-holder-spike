@@ -109,9 +109,59 @@ jobs:
           echo "os=$os" >> "$GITHUB_OUTPUT"
           echo "runners: $os"
 
-  perf:
+  # The correctness gates, in CI. They have never run here: `bench.Verify` was local-only, which is fine while the
+  # arm is a shape nobody is proposing to ship, and not fine for open question 4 - the flat index moves index state
+  # onto the object the seqlock guards, so "can one epoch cover both" is a correctness question, not a speed one.
+  # Both shapes are gated because `-Dkv.flatIndex` is a folded static final: a fork that only ever sees the shipped
+  # shape never compiles the flat read, so a green default run says nothing about the flat one.
+  verify:
     needs: [ warm, parity ]
     if: ${{ needs.parity.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.parity.outputs.os) }}
+        jdk: ${{ fromJSON(inputs.jdk) }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+          cache: maven
+          cache-dependency-path: pom.xml
+
+      - name: build
+        run: |
+          set -euo pipefail
+          mvn -B -q -DskipTests package
+          java -version 2>&1 | head -3
+
+      # Sharding rebuilds one regex per shard and only CI sets SHARDS>1, so this is the part of ci/gate.sh that
+      # nothing local ever exercises. It stubs java, so it costs one `benchmarks.jar -l` and never starts a fork.
+      - name: prove the sharded cell sets
+        run: |
+          set -euo pipefail
+          bash ci/prove-sharding.sh
+
+      - name: gates - shipped shape
+        run: |
+          set -euo pipefail
+          java -cp target/benchmarks.jar bench.Verify
+
+      - name: gates - flat index (-Dkv.flatIndex=true)
+        run: |
+          set -euo pipefail
+          java -Dkv.flatIndex=true -cp target/benchmarks.jar bench.Verify
+
+
+  perf:
+    needs: [ warm, parity, verify ]
+    if: ${{ needs.parity.result == 'success' && needs.verify.result == 'success' }}
+
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
