@@ -212,6 +212,66 @@ public class PopulateBench {
 		a.endBulk( x, size );
 		return a;
 	}
+	/**
+	 * Leg A of phase 12: the cursor with the sidecar built in the same op. {@link #populateHolderCursor} is the
+	 * incumbent, so the delta is the insert pass and nothing else. Batched after the array fill, not interleaved
+	 * per entry — the point of the cell is whether a sidecar costs anything on the construction path at n=5, and
+	 * batching is the shape {@code commit()} would take.
+	 */
+	@Benchmark
+	public Object populateCursorSidecar() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = new Sidecar();
+		s.data = d;
+		s.hashes = hs;
+		s.slot = new short[ sidecarCapacity( size ) ];
+		java.util.Arrays.fill( s.slot, Sidecar.EMPTY );
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			hs[ i ] = k.h64();
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+		}
+		s.insertAll( size );
+		a.endBulk( x, size );
+		return a;
+	}
+
+	/**
+	 * Leg A's variant: the insert fused into the fill loop instead of run as a second pass over {@code hashes[]}.
+	 * {@link #populateCursorSidecar} reads the hashes twice; this reads them once. If the fused shape is not faster,
+	 * the second pass is not the cost and leg A's delta is genuinely the probe.
+	 */
+	@Benchmark
+	public Object populateCursorSidecarInterleaved() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = new Sidecar();
+		s.data = d;
+		s.hashes = hs;
+		s.slot = new short[ sidecarCapacity( size ) ];
+		java.util.Arrays.fill( s.slot, Sidecar.EMPTY );
+		int mask = s.slot.length - 1;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			long h = k.h64();
+			hs[ i ] = h;
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+			int pos = ( int ) h & mask;
+			while ( s.slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
+			s.slot[ pos ] = ( short ) i;
+		}
+		a.endBulk( x, size );
+		return a;
+	}
 
 	private int sink;
 
@@ -360,6 +420,167 @@ public class PopulateBench {
 		return m;
 	}
 
+	/**
+	 * Arm 3's build, cold: one {@code short[]} at ~2n plus one pass that probes and stores. Beside
+	 * {@link #populateHm} and {@link #populateChm}, which are what {@code convert()} costs per entry - {@code Node}
+	 * objects and a table - so the allocation rows here are the whole build bar, not a footnote to it.
+	 */
+	@Benchmark
+	public Object buildSidecar() {
+		return Sidecar.build( templateData, templateHashes, size, sidecarCapacity( size ) );
+	}
+
+	/**
+	 * Arm 3 on a pooled cycle: the clear is the cost the draft's breakeven forgot, and it is the arm's allocation
+	 * question answered in one row - it should read 0 B/op, because {@code reset()} and this array are both reused.
+	 */
+	@Benchmark
+	public Object refillSidecar() {
+		pooledSidecar.clear();
+		pooledSidecar.insertAll( size );
+		return pooledSidecar;
+	}
+
+	/**
+	 * Leg A's pooled shape: the cursor refill with the sidecar cleared and rebuilt in the same op, against
+	 * {@link #populateHolderCursor} and {@link #refillSidecar} as the two flanks. The two field stores are the
+	 * re-publish a retained buffer needs if {@code beginBulk} hands back a different array pair — the invariant the
+	 * spec names, priced here rather than hidden.
+	 */
+	@Benchmark
+	public Object refillCursorSidecar() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = pooledCursorSidecar;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			hs[ i ] = k.h64();
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+		}
+		s.data = d;
+		s.hashes = hs;
+		s.clear();
+		s.insertAll( size );
+		a.endBulk( x, size );
+		return a;
+	}
+
+	/**
+	 * The pooled cycle with the insert fused into the fill, beside {@link #refillCursorSidecar}. Same question as
+	 * {@link #populateCursorSidecarInterleaved}, on the recycled target where the clear walk dominates.
+	 */
+	@Benchmark
+	public Object refillCursorSidecarInterleaved() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = pooledCursorSidecar;
+		// Re-point the retained sidecar before clearing it, exactly as the non-interleaved cell does: `beginBulk` can
+		// hand back a different array pair, and a retained buffer that goes stale is a correctness bug, not a cost.
+		s.data = d;
+		s.hashes = hs;
+		s.clear();
+		int mask = s.slot.length - 1;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			long h = k.h64();
+			hs[ i ] = h;
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+			int pos = ( int ) h & mask;
+			while ( s.slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
+			s.slot[ pos ] = ( short ) i;
+		}
+		a.endBulk( x, size );
+		return a;
+	}
+
+	/**
+	 * Leg B's construction, cold: the same interleaved fill as {@link #populateCursorSidecarInterleaved}, against a
+	 * floor-capacity table ({@code FLOOR_SLOTS}) instead of one sized to {@code 2n}. The question is whether an
+	 * always-on index costs more to allocate than it saves on the read - the {@code alloc.rate.norm} row is the
+	 * answer, since a floor table at n=5 is the arm's whole per-scope garbage.
+	 */
+	@Benchmark
+	public Object populateFloorSidecarInterleaved() {
+		KeyValueArrHashed a = new KeyValueArrHashed( size );
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = new Sidecar();
+		s.data = d;
+		s.hashes = hs;
+		s.slot = new short[ Sidecar.capacityFor( size, FLOOR_SLOTS ) ];
+		java.util.Arrays.fill( s.slot, Sidecar.EMPTY );
+		int mask = s.slot.length - 1;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			long h = k.h64();
+			hs[ i ] = h;
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+			int pos = ( int ) h & mask;
+			while ( s.slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
+			s.slot[ pos ] = ( short ) i;
+		}
+		a.endBulk( x, size );
+		// Publish the index the way a port would, so the cold cell measures the whole shape, not a detached table.
+		x.sidecar = s;
+		return a;
+	}
+
+	/**
+	 * Leg B's construction, pooled: the floor-capacity table cleared and refilled inside the op, beside
+	 * {@link #refillCursorSidecarInterleaved}. The clear walk is O(capacity), so the floor is exactly what this
+	 * cell prices - a 32-slot wipe on a 5-entry scope is the cost leg B trades the branch for.
+	 */
+	@Benchmark
+	public Object refillFloorSidecarInterleaved() {
+		KeyValueArrHashed a = borrowed;
+		a.reset();
+		KeyValueArrHashed.Holder x = a.beginBulk( size );
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		Sidecar s = pooledFloorSidecar;
+		s.data = d;
+		s.hashes = hs;
+		s.clear();
+		int mask = s.slot.length - 1;
+		for ( int i = 0; i < size; i++ ) {
+			Key k = keys[ i ];
+			long h = k.h64();
+			hs[ i ] = h;
+			d[ i * 2 ] = k;
+			d[ i * 2 + 1 ] = SHARED_VALUE;
+			int pos = ( int ) h & mask;
+			while ( s.slot[ pos ] != Sidecar.EMPTY ) pos = ( pos + 1 ) & mask;
+			s.slot[ pos ] = ( short ) i;
+		}
+		// The arm's whole point is that the index is reachable from the scope, so publish it the way a port would.
+		a.endBulk( x, size );
+		x.sidecar = s;
+		return a;
+	}
+
+	/** Arm 3's table: next power of two at or above 2n, so the load factor stays at or below 0.5 at every size. */
+	private static int sidecarCapacity( int n ) {
+		return Sidecar.capacityFor( n, 0 );
+	}
+
+	/** Leg B's floor capacity, matching `ScanBench.FLOOR_SLOTS` - see {@code Sidecar.capacityFor}. */
+	private static final int FLOOR_SLOTS = 32;
+
+	private Sidecar pooledSidecar;
+	/** The pooled arm's sidecar over the pooled *holder's* arrays, so leg A measures the insert against the same recycled target as {@link #populateHolderCursor}. */
+	private Sidecar pooledCursorSidecar;
+	/** Leg B's pooled target at the floor capacity, beside {@link #pooledCursorSidecar} at the exact one. */
+	private Sidecar pooledFloorSidecar;
 	private KeyValueArrHashed borrowed;
 	private Map<Key, Object> borrowedLhm;
 	private Map<Key, Object> borrowedHm;
@@ -390,6 +611,13 @@ public class PopulateBench {
 		for ( int i = 0; i < size; i++ ) src.putBlind( keys[ i ], SHARED_VALUE );
 		templateData = src.templateData();
 		templateHashes = src.templateHashes();
+		// Arm 3's pooled target: built once from the template, then cleared and refilled inside the op, which is
+		// exactly what a scope that keeps its sidecar across reset() does.
+		pooledSidecar = Sidecar.build( templateData, templateHashes, size, sidecarCapacity( size ) );
+		// Leg A's pooled target: built over the holder's own arrays, before reset() zeroes them, so the retained
+		// references are the ones the op will re-point. Building after reset would seed every slot from a zero hash.
+		pooledCursorSidecar = Sidecar.build( borrowed.snapshot().data, borrowed.snapshot().hashes, size, sidecarCapacity( size ) );
+		pooledFloorSidecar = Sidecar.build( borrowed.snapshot().data, borrowed.snapshot().hashes, size, Sidecar.capacityFor( size, FLOOR_SLOTS ) );
 	}
 
 	private static int capacityFor( int n ) {

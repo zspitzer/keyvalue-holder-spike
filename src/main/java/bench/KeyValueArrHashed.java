@@ -55,6 +55,10 @@ public final class KeyValueArrHashed {
 		Object[] data;              // pairs at [0, count*2), contiguous
 		long[] hashes;              // parallel 64-bit hashes at [0, count), contiguous
 		final Map<Key, Object> map; // null until converted
+		// SPIKE ONLY - arm 3's open-addressed index over the pairs in `data`/`hashes`. Cleared by every write that
+		// does not mirror itself into it, so a read can never see a stale entry: the index is valid only while the
+		// snapshot it was built over is unchanged. Not ported.
+		Sidecar sidecar;
 		volatile int count;
 		volatile int epoch;         // even = stable, odd = a write is in flight
 
@@ -191,6 +195,71 @@ public final class KeyValueArrHashed {
 
 	// LUCEE IMPL DIFFERENT - the converted read is getOrDefault( key, ABSENT ) against a private sentinel, not
 	// containsKey + get, and the holder reads through asMap() rather than a mapRead helper.
+
+	/** SPIKE ONLY - the bound snapshot's arrays, so the phase-12 sidecar arm can index a published holder. Not ported. */
+	Holder snapshot() {
+		return h;
+	}
+
+	/** SPIKE ONLY - build arm 3's index over the current snapshot and publish it on the holder. Not ported. */
+	void attachSidecar( int capacity ) {
+		Holder x = h;
+		x.sidecar = Sidecar.build( x.data, x.hashes, x.count, capacity );
+	}
+
+	/**
+	 * SPIKE ONLY - arm 3's read: {@code get()} with the index consulted ahead of the scan. The synced path is the same
+	 * seqlock loop {@code getBound} runs, because a reader that loaded an index before a compaction would otherwise
+	 * answer another key's value - the failure {@code Verify.sidecarUnderContention} exists to catch.
+	 */
+	Object getArm( Key key ) {
+		Holder x = h;
+		if ( x.map != null ) return mapRead( x.map, key );
+		Sidecar s = x.sidecar;
+		if ( s != null && !synced ) return s.get( key, key.h64() );
+		long targetHash = key.h64();
+		if ( !synced ) return scanSmall( x.hashes, x.data, x.count, targetHash, key );
+		return getArmBound( x, key, targetHash );
+	}
+
+	/** The synced arm read: one validated probe, retry on a torn epoch, lock as the last resort. */
+	private Object getArmBound( Holder x, Key key, long targetHash ) {
+		for ( int spin = 0; spin < 64; spin++ ) {
+			x = h;
+			if ( x.map != null ) return mapRead( x.map, key );
+			int e = (int) EPOCH.getAcquire( x );
+			if ( ( e & 1 ) != 0 ) {
+				Thread.onSpinWait();
+				continue;
+			}
+			// `count` is read before the probe, so a write that shifted the pairs is caught by the epoch check below
+			// rather than by a bounds test inside the probe.
+			if ( x.count == 0 ) return NOT_FOUND;
+			Sidecar s = x.sidecar;
+			Object found = s != null ? s.get( key, targetHash )
+				: scanBound( x.hashes, x.data, x.count, targetHash, key );
+			VarHandle.acquireFence();
+			if ( NO_VALIDATE || ( h == x && x.epoch == e ) ) return found;
+		}
+		return readUnderLock( key, targetHash );
+	}
+
+	/** The validated scan, a copy of {@code getBound}'s loop body: `getBound` stays untouched so its baseline is still the one every earlier round quoted. */
+	private static Object scanBound( long[] hs, Object[] d, int n, long targetHash, Key key ) {
+		Object found = NOT_FOUND;
+		for ( int i = 0; i < n; i++ ) {
+			if ( hs[i] == targetHash && key.equals( ELEMENT.getAcquire( d, i * 2 ) ) ) {
+				found = ELEMENT.getAcquire( d, i * 2 + 1 );
+				break;
+			}
+		}
+		return found;
+	}
+
+	/** @return the holder's index, or {@code null}. Gate-visible: a write must have cleared it. */
+	Sidecar sidecar() {
+		return h.sidecar;
+	}
 
 	/** @return the value for the key, or {@code NOT_FOUND}; a converted holder answers through its map */
 	public Object get( Key key ) {
@@ -433,6 +502,9 @@ public final class KeyValueArrHashed {
 			h.map.put( key, value == null ? SHARED_NULL : value );
 			return true;
 		}
+		// An index answers from the snapshot it was built over. A write that adds an entry the index never saw would
+		// make a present key read as absent forever, so every write drops it rather than trying to mirror itself.
+		h.sidecar = null;
 		long targetHash = key.h64();
 		if ( !synced ) return putHolder( key, value, targetHash );
 		return putBound( key, value, targetHash );
@@ -489,6 +561,8 @@ public final class KeyValueArrHashed {
 			h.map.put( key, value == null ? SHARED_NULL : value );
 			return true;
 		}
+		// see `put` - the blind window has the same rule: a key it adds is invisible to an index
+		h.sidecar = null;
 		if ( synced ) return putBound( key, value, key.h64() );
 		long targetHash = key.h64();
 		Holder x = h;
@@ -636,7 +710,11 @@ public final class KeyValueArrHashed {
 	/** @return true when the caller must delegate to the map instead */
 	public boolean remove( Key key ) {
 		// a delete changes the slot layout the blind window was opened against
+		// a delete changes the slot layout the blind window was opened against
 		putBlind = false;
+		// and the index too: `compact` shifts every index the sidecar holds, so it is dropped rather than fixed up.
+		// Dropping costs one store, and the next read falls back to the scan.
+		h.sidecar = null;
 		if ( h.map != null ) return h.map.remove( key ) != null;
 		return removeBound( key, key.h64() );
 	}
@@ -777,6 +855,8 @@ public final class KeyValueArrHashed {
 			x.data[i * 2 + 1] = null;
 		}
 		x.count = 0;
+		// the index is gone with everything else it described; a pooled holder must not carry a stale one
+		x.sidecar = null;
 		x.epoch = 0;
 		synced = false;
 		owner = null;

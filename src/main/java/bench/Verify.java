@@ -47,6 +47,11 @@ public final class Verify {
 		check( "a reset 64-slot holder misses every key, stale data aside", Verify::reset64MissesAll );
 		check( "all three unpublished read shapes agree, including past slot 64", Verify::unboundReadShapesAgree );
 		check( "keys( dst ) reuses, terminates, and agrees with keys()", Verify::keysDstReusesAndTerminates );
+		check( "arm 3: a hash-collision straddle resolves through the index", Verify::sidecarCollisionStraddle );
+		check( "arm 3: an unmirrored write drops the index and stays selective", Verify::sidecarSelectivity );
+		check( "arm 3: reset() clears the index and every key misses", Verify::sidecarResetClears );
+		check( "arm 3: order and positional reads survive an index read storm", Verify::sidecarKeepsOrder );
+		check( "arm 3: concurrent writes never hand a reader a stale index", Verify::sidecarUnderContention );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -688,6 +693,122 @@ public final class Verify {
 		// a1 is shadowed by local in this fixture, so all three answer from local
 		eq( skip, eager, "SKIP_NULL vs EAGER" );
 		eq( lazy, eager, "LAZY_CREATE vs EAGER" );
+	}
+
+	// ---- arm 3 gates ----
+	//
+	// The index answers from the snapshot it was built over, so every gate here is about the same thing from a
+	// different side: an index that outlives a write is a wrong answer, not a slow one.
+
+	/** Gate 1: the same collision round 41's validator compares keys for, resolved through the sidecar. */
+	private static void sidecarCollisionStraddle() {
+		KeyValueArrHashed a = build( true, 14 );
+		Key[] keys = new Key[ 14 ];
+		for ( int i = 1; i <= 13; i++ ) keys[ i ] = new Key( "k" + i );
+		// Slot 0 carries slot 5's hash, so one lookup matches two slots and only one of them passes equals.
+		a.collideHashes( 5, 0 );
+		a.attachSidecar( Sidecar.capacityFor( 13, 0 ) );
+		if ( a.sidecar() == null ) throw new AssertionError( "the index was not published" );
+		eq( a.getArm( keys[ 6 ] ), 6, "k6 resolves past the colliding slot" );
+		if ( a.getArm( keys[ 1 ] ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "k1 resolved through the index" );
+	}
+
+	/** Gate 2: any write that adds an entry the index never saw must drop it, and the read must stay correct. */
+	private static void sidecarSelectivity() {
+		KeyValueArrHashed a = build( true, 13 );
+		Key k14 = new Key( "k14" );
+		for ( int append: new int[] { 0, 1, 2 } ) {
+			if ( append == 1 ) a.put( k14, 14 );
+			if ( append == 2 ) a.remove( new Key( "k7" ) );
+			if ( append > 0 && a.sidecar() != null ) throw new AssertionError( "the index survived a write (append " + append + ")" );
+			a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+			for ( int i = 1; i <= 13; i++ ) {
+				if ( i == 7 && append >= 2 ) continue;
+				// `build` stores the key's own number, so a delete shifts the positional index but never the values.
+				// k3 was overwritten to 999 by the previous pass, so 999 is what it must answer from here on.
+				int want = ( i == 3 && append > 0 ) ? 999 : i;
+				eq( a.getArm( new Key( "k" + i ) ), want, "k" + i + " through the index (append " + append + ")" );
+			}
+			if ( append >= 1 ) eq( a.getArm( k14 ), 14, "k14 through a rebuilt index" );
+			// An overwrite is an unmirrored write too, so it must drop the index rather than answer from it.
+			a.put( new Key( "k3" ), 999 );
+			if ( a.sidecar() != null ) throw new AssertionError( "an overwrite kept the index" );
+			eq( a.getArm( new Key( "k3" ) ), 999, "the overwritten value reads back" );
+			// Re-attach at the arm's own capacity rule; the table is rebuilt every pass, so the next pass reads a
+			// fresh index rather than one built over arrays a write already shifted.
+			a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+		}
+	}
+
+	/** Gate 4: a pooled release must not leave a recycled holder carrying an index into somebody else's arrays. */
+	private static void sidecarResetClears() {
+		KeyValueArrHashed a = build( true, 13 );
+		a.attachSidecar( Sidecar.capacityFor( 13, 0 ) );
+		if ( !Integer.valueOf( 13 ).equals( a.getArm( new Key( "k13" ) ) ) ) throw new AssertionError( "k13 absent before the reset" );
+		a.reset();
+		if ( a.sidecar() != null ) throw new AssertionError( "reset() left an index on the holder" );
+		for ( int i = 1; i <= 13; i++ ) {
+			if ( a.getArm( new Key( "k" + i ) ) != KeyValueArrHashed.NOT_FOUND ) {
+				throw new AssertionError( "k" + i + " still resolves on a reset holder" );
+			}
+		}
+	}
+
+	/** Gate 5: an index must not perturb declaration order or positional reads, because `arguments` depends on both. */
+	private static void sidecarKeepsOrder() {
+		KeyValueArrHashed a = build( true, 13 );
+		a.attachSidecar( Sidecar.capacityFor( 13, 0 ) );
+		Key[] want = keys( 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 );
+		for ( int i = 0; i < 200; i++ ) a.getArm( new Key( "k" + ( ( i % 13 ) + 1 ) ) );
+		eqKeys( a.keys(), 13, want, "order after 200 index reads" );
+		for ( int i = 0; i < 13; i++ ) eq( a.getAt( i ), i + 1, "getAt " + i + " after the read storm" );
+	}
+
+	/**
+	 * Gate 3: the seqlock invariant against a published index. Readers hold {@code Sidecar} references across writes
+	 * that shift every index they describe, so a validated read is the only thing that keeps them honest - without
+	 * one this gate returns another key's value rather than throwing.
+	 */
+	private static void sidecarUnderContention() {
+		KeyValueArrHashed a = build( true, 64 );
+		int readers = 8;
+		boolean[] stop = new boolean[ 1 ];
+		int[] wrong = new int[ 1 ];
+		Thread[] ts = new Thread[ readers + 1 ];
+		for ( int t = 0; t < readers; t++ ) {
+			final int base = t * 8;
+			ts[ t ] = new Thread( () -> {
+				for ( int spin = 0; !stop[ 0 ]; spin++ ) {
+					for ( int i = 0; i < 8; i++ ) {
+						int idx = ( base + i ) % 64;
+						// A concurrent delete legitimately answers NOT_FOUND; a value that belongs to another key is a
+						// stale index, which is the failure this gate exists to catch.
+						Object v = a.getArm( new Key( "k" + ( idx + 1 ) ) );
+						if ( v != KeyValueArrHashed.NOT_FOUND && !Integer.valueOf( idx + 1 ).equals( v ) ) wrong[ 0 ]++;
+					}
+					if ( ( spin & 127 ) == 0 ) a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+				}
+			} );
+		}
+		ts[ readers ] = new Thread( () -> {
+			for ( int i = 0; i < 400; i++ ) {
+				Key key = new Key( "c" + i );
+				a.put( key, i );
+				if ( ( i & 3 ) == 0 ) a.remove( key );
+				if ( ( i & 7 ) == 0 ) a.remove( new Key( "k" + ( ( i % 64 ) + 1 ) ) );
+				if ( ( i & 7 ) == 0 ) a.put( new Key( "k" + ( ( i % 64 ) + 1 ) ), ( i % 64 ) + 1 );
+			}
+			stop[ 0 ] = true;
+		} );
+		for ( Thread t: ts ) t.start();
+		try {
+			for ( Thread t: ts ) t.join( 10000 );
+			stop[ 0 ] = true;
+			for ( Thread t: ts ) t.join( 10000 );
+		} catch ( InterruptedException e ) {
+			throw new RuntimeException( e );
+		}
+		if ( wrong[ 0 ] > 0 ) throw new AssertionError( wrong[ 0 ] + " stale-index reads out of the seqlock arm" );
 	}
 
 	private static Key[] keys( int... vs ) {
