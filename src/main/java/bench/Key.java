@@ -24,6 +24,21 @@ public final class Key {
 		this.h64 = createHash64( this.upper );
 	}
 
+	/**
+	 * A key carrying a supplied hash - the deserialized shape. {@code KeyImpl.h64} is {@code transient}, so a key that
+	 * crossed serialization comes back with {@code h64 == 0} and {@code equals} short-circuits on {@code h64 == h64}.
+	 * {@link #createHash64} deliberately never returns 0 for a constructed key, which is the guarantee a cleared slot
+	 * sentinel ({@code hashes[i] = 0L}) rests on; this constructor exists so an arm can break that guarantee on
+	 * purpose rather than assume it holds.
+	 * <p>
+	 * Spike only, used by {@code KeyValueStress.DiscardVsZeroHashKey}. Not part of any cell's population.
+	 */
+	Key( String key, long h64 ) {
+		this.key = key;
+		this.upper = key.toUpperCase();
+		this.h64 = h64;
+	}
+
 	private static final long[] createLookupTable() {
 		long[] _byteTable = new long[ 256 ];
 		long h = 0x544B2FBACAAF1684L;

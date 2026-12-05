@@ -292,6 +292,16 @@ public final class KeyValueArrHashed {
 		return getBound( x, key, targetHash );
 	}
 
+	/**
+	 * SPIKE ONLY - the scan a deserialized {@code KeyImpl} drives. Its {@code h64} is {@code transient}, so it comes
+	 * back as 0, and {@code KeyImpl.equals} short-circuits on {@code h64 == h64} - which makes {@code 0 == 0} true
+	 * against any pair still holding such a key. {@link #get( Key )} cannot model this because {@link Key} never
+	 * produces a 0 hash ({@code createHash64} returns 1L instead), so the target hash is passed explicitly here.
+	 */
+	Object getZeroHash( Key key ) {
+		Holder x = h;
+		return scanSmall( x.hashes, x.data, x.count, 0L, key );
+	}
 	/** The synced seqlock read: validated scan, retry on a torn epoch, lock as the last resort. */
 	private Object getBound( Holder x, Key key, long targetHash ) {
 		for ( int spin = 0; spin < 64; spin++ ) {
@@ -861,6 +871,29 @@ public final class KeyValueArrHashed {
 	private KeyValueArrHashed( Object[] data, long[] hashes, int count ) {
 		this.floor = hashes.length;
 		h = new Holder( data, hashes, count, 0, null );
+	}
+	/**
+	 * Model of {@code KeyValueHolder.discardBulk} - the duplicate-key arm of {@code commitValidated}. Copied line
+	 * for line from the shipped ordering so an arm over this cannot disagree with the code it models: zero the hash
+	 * FIRST, then null the pair, loop over {@code [0,n)}, and only after the loop publish {@code count = 0}.
+	 * <p>
+	 * No fence and no epoch bump, which is the whole hazard: {@code scanSmall} reads {@code hashes[i] == targetHash}
+	 * and {@code key.equals( data[i*2] )} as two loads with {@code count} still {@code > i} between them.
+	 * <p>
+	 * {@code phase 9} advances {@code count} per slot on the slow-lane fill, so this now runs over a populated
+	 * {@code [0,n)} rather than {@code [0,0)} - the window widens, it does not open.
+	 */
+	void discardBulk( Holder x, int n ) {
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		for ( int i = 0; i < n; i++ ) {
+			hs[ i ] = 0L;
+			d[ i * 2 ] = null;
+			d[ i * 2 + 1 ] = null;
+		}
+		x.count = 0;
+		// core additionally nulls `x.batch` here; the spike's Holder carries no batch handle, because it never
+		// models StructImpl.Batch. The ordering that matters for this arm is the count store staying last.
 	}
 
 	/** Pool release. Only unbound scopes reach the pool, so {@code synced} is cleared here too. */
