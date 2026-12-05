@@ -2,6 +2,9 @@ target/
 test-output/
 dependency-reduced-pom.xml
 
+# a hand-written capture banner no script in ci/ reads or writes; the referenced run output is gitignored
+ci/log/
+
 # Heap dumps, hprof, GC logs
 *.hprof
 *.phd
