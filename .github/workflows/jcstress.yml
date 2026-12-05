@@ -203,7 +203,7 @@ jobs:
               echo "| (none parsed) | no jcstress transcript |"
             fi
             echo
-            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ci/jcstress.sh KNOWN_FORBIDDEN\`: **$(cat forbidden-outside-known.txt 2>/dev/null || echo 'n/a (script did not reach the tally)')**"
             echo
           } >> "$S"
 
@@ -282,7 +282,7 @@ jobs:
           {
             echo "## jcstress x86 (control) - JDK ${{ matrix.jdk }}, \`${{ inputs.mode }}\` x${{ inputs.repeat }}"
             echo
-            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ci/jcstress.sh KNOWN_FORBIDDEN\`: **$(cat forbidden-outside-known.txt 2>/dev/null || echo 'n/a (script did not reach the tally)')**"
             echo
             echo "Read against the arm job. The publication arms cannot fail here."
           } >> "$GITHUB_STEP_SUMMARY"

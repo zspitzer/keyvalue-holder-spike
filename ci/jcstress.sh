@@ -119,8 +119,10 @@ echo "arm coverage: $(echo $named | wc -w) named, all expected arms present"
 # Surface them WITHOUT letting them mask a real FORBIDDEN hit in another arm.
 #
 # Match 'Observed forbidden state' - the failure summary line - NOT the word "Forbidden". That
-# word is also an outcome-table COLUMN header and appears in every arm's results block whether
 # it fired or not, so grepping it reports a violation on a clean run. That was the bug.
+# This list is the ONLY exemption list in the repo; ci/*.yml step summaries read the tally this
+# script writes rather than re-deriving it, so a new known arm cannot be exempted in one place and
+# counted as a violation in the other.
 KNOWN_FORBIDDEN="ResetVsGet|DiscardVsGet|DiscardVsZeroHashKey"
 if grep -i 'Observed forbidden state' jcstress.txt | grep -qvE "$KNOWN_FORBIDDEN"; then
 	echo "::error::a forbidden outcome was observed on an arm that is not a known pre-existing failure"
@@ -137,4 +139,8 @@ if grep -E '\[FAILED\]' jcstress.txt | grep -qvE "$KNOWN_FORBIDDEN"; then
 	exit 1
 fi
 
+# Tally for the step summary: forbidden hits that are NOT in KNOWN_FORBIDDEN. Written here so the
+# workflow label cannot carry a stale exemption list of its own.
+grep -i 'Observed forbidden state' jcstress.txt 2>/dev/null | grep -vE "$KNOWN_FORBIDDEN" | wc -l \
+	| tr -d ' ' > forbidden-outside-known.txt
 exit 0

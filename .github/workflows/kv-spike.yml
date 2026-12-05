@@ -323,7 +323,7 @@ jobs:
               echo "| (none parsed) | no jcstress transcript - \`stress=off\`, or see jcstress.txt |"
             fi
             echo
-            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ci/jcstress.sh KNOWN_FORBIDDEN\`: **$(cat forbidden-outside-known.txt 2>/dev/null || echo 'n/a (script did not reach the tally)')**"
             echo
           } >> "$S"
 
@@ -520,7 +520,7 @@ jobs:
             echo "| fork knobs | \`${{ inputs.knobs }}\` |"
             echo
             ran=$(grep -oE '\[(OK|FAILED)\] bench\.KeyValueStress\.\w+' "$JS" 2>/dev/null | sed -E 's/.*\.//' | sort -u || true)
-            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ResetVsGet\`: **$(grep -i 'Observed forbidden state' "$JS" 2>/dev/null | grep -v ResetVsGet | wc -l || true)**"
+            echo "arms reported: **$(echo $ran | wc -w)** | forbidden outside \`ci/jcstress.sh KNOWN_FORBIDDEN\`: **$(cat forbidden-outside-known.txt 2>/dev/null || echo 'n/a (script did not reach the tally)')**"
             echo
           } >> "$S"
 
