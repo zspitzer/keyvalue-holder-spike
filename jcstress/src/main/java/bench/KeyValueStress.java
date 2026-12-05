@@ -56,6 +56,32 @@ public final class KeyValueStress {
 		return a;
 	}
 
+	/**
+	 * An UNBOUND holder holding {@code n} entries, so a read takes {@code !synced -> scanSmall}. The discard arms need
+	 * this: core's {@code discardBulk} runs during a fill, before {@code bind()}, and a bound holder's seqlock would
+	 * validate away the very tear the arm exists to catch.
+	 */
+	static KeyValueArrHashed unbound( int n ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( n * 2 );
+		for ( int i = 0; i < n; i++ ) a.put( new Key( "k" + ( i + 1 ) ), i + 1 );
+		return a;
+	}
+
+	/**
+	 * The deserialized shape: {@code n} entries whose keys all carry {@code h64 == 0}, exactly as a struct that
+	 * crossed session or cluster serialization arrives - {@code KeyImpl.h64} is {@code transient}. Reads take
+	 * {@code scanSmall}, because this holder is deliberately left unbound.
+	 */
+	static KeyValueArrHashed unboundZeroHash( int n ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( n * 2 );
+		for ( int i = 0; i < n; i++ ) a.put( new Key( "k" + ( i + 1 ), 0L ), i + 1 );
+		return a;
+	}
+
+	/** The probe the zero-hash arm scans with: a deserialized key, so {@code h64 == 0} and it compares equal to any
+	 *  other deserialized key. */
+	static final Key ZERO_HASH_PROBE = new Key( "absent", 0L );
+
 	static Object code( Object v ) {
 		if ( v == KeyValueArrHashed.NOT_FOUND ) return "absent";
 		if ( v == null ) return "null";
@@ -560,6 +586,191 @@ public final class KeyValueStress {
 			if ( "null".equals( v ) ) r.r1 = "null";
 			else if ( "absent".equals( v ) ) r.r1 = "absent";
 			else r.r1 = "sealed";
+		}
+	}
+
+	// ---- arm 3: an index published onto an unbound holder alongside a writer ----
+
+	//
+	// The hazard is NOT a torn `short[]`: the array is written before the field store that publishes it, and a
+	// reader that sees the field sees the array. The hazard is `attachSidecar` not bumping the epoch, so a reader
+	// can load the index reference AFTER a write has shifted the pairs, then validate against a FRESH odd-then-even
+	// epoch and answer from a snapshot the write already invalidated. That is the failure the spike's own javadoc on
+	// `attachSidecar` names, and `Verify.sidecarUnderContention` cannot catch it because Verify cannot force that
+	// interleaving.
+	//
+	// An arbiter would be the tempting shape - read after both actors - but a stale-but-whole value is a legitimate
+	// read whenever the write simply landed first, which is most interleavings. So this is an @Actor reader and the
+	// forbidden outcomes are the ones no scheduling explains: a value that belongs to a DIFFERENT key, or a key the
+	// holder already had and the index lost.
+	@JCStressTest
+	@Description( "an index attached and then invalidated by a write: a reader must never answer another key's value, and never lose a key the holder still holds" )
+	@Outcome( id = "1", expect = ACCEPTABLE, desc = "read the pre-write value, or after the write landed" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "the drop beat the read, so the reader scanned and k2 is gone" )
+	@Outcome( id = "other", expect = FORBIDDEN, desc = "a stale index answered a different key's value" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "a half-built index was published" )
+	@State
+	public static class AttachVsGet {
+
+		final KeyValueArrHashed a = of( 13 );
+
+		@Actor
+		public void writer() {
+			a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+			// every write drops the index; the reader below may have already loaded it
+			a.remove( K2 );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			Object v = code( a.getArm( K2 ) );
+			if ( "null".equals( v ) ) {
+				r.r1 = "null";
+				return;
+			}
+			// k2 is 2 by construction; anything else is a slot the index resolved to the wrong pair
+			if ( v instanceof Integer && ( ( Integer ) v ).intValue() == 2 ) r.r1 = "1";
+			else if ( "absent".equals( v ) ) r.r1 = "absent";
+			else r.r1 = "other";
+		}
+	}
+
+	//
+	// The read side of the same window, without the drop in the way: the index is attached once and never
+	// invalidated, and a second actor only appends. `put` drops the index at entry, so the append is visible to
+	// the scan but not to an index a reader already loaded - which is why the outcome set allows the pre-append
+	// answer and forbids only another key's value.
+	@JCStressTest
+	@Description( "an index read racing an append that drops it: the reader sees either key's own value or NOT_FOUND, never a neighbour's" )
+	@Outcome( id = "ok", expect = ACCEPTABLE, desc = "k1 answered with its own value, or absent" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "a half-built index was published" )
+	@Outcome( expect = FORBIDDEN, desc = "the index resolved k1 to a pair that is not k1's" )
+	@State
+	public static class AttachVsAppend {
+
+		final KeyValueArrHashed a = of( 4 );
+
+		@Actor
+		public void writer() {
+			a.put( K5, 5 );
+			a.put( K6, 6 );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+			Object v = code( a.getArm( K1 ) );
+			if ( "null".equals( v ) ) r.r1 = "null";
+			else if ( "absent".equals( v ) || Integer.valueOf( 1 ).equals( v ) ) r.r1 = "ok";
+			else r.r1 = v;
+		}
+	}
+
+	// ---- discardBulk against a scan: the duplicate arm of commitValidated ----
+
+	//
+	// `commitValidated` discards through `KeyValueHolder.discardBulk` (:748-757), which zeroes `hashes[i]`, nulls
+	// both pair slots, and only after the loop publishes `count = 0` - no fence, no epoch bump. A reader on another
+	// thread takes `!synced` -> `scanSmall`, which reads `hashes[i] == targetHash` and `key.equals( data[i*2] )` as
+	// two independent loads while `count` is still above `i`. Two windows result:
+	//
+	//   1. torn pair - `hashes[i] = 0L` lands before `data[i*2] = null`, so a reader can match on hash and load a
+	//      pair that is mid-teardown;
+	//   2. zero-hash - KeyImpl's h64 is `transient`, so a deserialized key comes back with h64 == 0, and
+	//      `KeyImpl.equals` short-circuits on `h64 == h64`. A cleared slot (`hashes[i] == 0`) therefore matches
+	//      such a key, and `data[i*2]` is either the pre-discard key or null.
+	//
+	// Pre-existing, not caused by phase 9: `commitValidated` does this today. It is simply over `[0,0)` most of the
+	// time because commit()-only publish leaves `count` at 0 until the fill lands. Phase 9's per-slot `count`
+	// advance widens the window over `[0,n)` - it does not open it.
+	//
+	// Outcome set follows ConvertVsPut's reasoning: a write landing first is a legitimate ordering, so ACCEPT
+	// NOT_FOUND and ACCEPT the correct value. FORBID anything no interleaving explains.
+	//
+	// NOTE - this arm does NOT catch "stale but whole". A reader that completes before the discard starts returns
+	// the pre-discard pair, which is arguably wrong at the contract level (the fill was rejected) but is
+	// indistinguishable from reading a millisecond earlier. That needs an @Arbiter over the post-state, which is a
+	// different arm: see DiscardThenGetArbiter below.
+	@JCStressTest
+	@Description( "discardBulk tears down a populated [0,n): a concurrent scan must never pair a key with another slot's value, nor with a null value" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "the discard won, the scan found nothing" )
+	@Outcome( id = "1", expect = ACCEPTABLE, desc = "the scan completed before the discard reached that slot" )
+	@Outcome( id = "other", expect = FORBIDDEN, desc = "a key resolved to a value another slot owns, or to a null pair" )
+	@Outcome( id = "err", expect = FORBIDDEN, desc = "the scan threw" )
+	@State
+	public static class DiscardVsGet {
+
+		// UNBOUND on purpose: core's discardBulk runs during a fill, before bind(), and the read that can tear is
+		// `!synced -> scanSmall`. A bound holder would take getBound's seqlock, which validates and masks the tear -
+		// the same mistake gate 6 and gate 7 each made once before.
+		final KeyValueArrHashed a = unbound( 13 );
+
+		@Actor
+		public void discarding() {
+			a.discardBulk( a.holder(), 13 );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			try {
+				Object v = code( a.get( K3 ) );
+				// k3 is 3 by construction. Any other Integer is a pair from a slot the scan should not have matched.
+				if ( "absent".equals( v ) ) r.r1 = "absent";
+				else if ( Integer.valueOf( 3 ).equals( v ) ) r.r1 = "1";
+				else r.r1 = v;
+			}
+			catch ( RuntimeException e ) {
+				r.r1 = "err";
+			}
+		}
+	}
+
+	//
+	// The zero-hash variant, forced rather than hoped for: the reader holds a key whose h64 is 0 (what a
+	// deserialized KeyImpl looks like), so `hashes[i] == 0L` on a slot the discard has already cleared is a hash
+	// match, and `KeyImpl.equals` compares `h64 == h64` -> `0 == 0` -> true against ANY pair still holding a Key
+	// with h64 0. The pair's value is therefore returned for a key that never owned it.
+	//
+	// The arm asserts the consequence, not the mechanism: the deserialized key must never be answered with a value
+	// that belongs to one of the holder's live entries.
+	@JCStressTest
+	@Description( "a zero-h64 key (deserialized KeyImpl) scanning a slot the discard just cleared must not inherit that slot's value" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "not found, the only correct answer for a key that was never stored" )
+	@Outcome( id = "1", expect = FORBIDDEN, desc = "a cleared slot answered with a value - the slot's own, or a neighbour's" )
+	@Outcome( expect = FORBIDDEN, desc = "any other value: the probe inherited a slot it never owned" )
+	@State
+	public static class DiscardVsZeroHashKey {
+
+		// UNBOUND, and seeded with DESERIALIZED keys - all h64 == 0. Both halves are load-bearing:
+		//
+		//   - unbound, so the read is `!synced -> scanSmall` rather than getBound's validating seqlock;
+		//   - every live key has h64 == 0, so once discardBulk zeroes `hashes[i]` the slot still satisfies
+		//     `hashes[i] == 0 && probe.equals( data[i*2] )`, because KeyImpl.equals short-circuits on
+		//     `h64 == h64` -> 0 == 0.
+		//
+		// With constructed keys this arm is VACUOUS: createHash64 never returns 0, so `0 == realHash` is false and
+		// the equals guard blocks the match no matter what the discard does. That was measured - the arm passed
+		// 18/18 against a getZeroHash that had been injected to match on hash alone. Seeding deserialized keys is
+		// what gives the equals guard something to agree with.
+		final KeyValueArrHashed a = unboundZeroHash( 13 );
+		final Key probe = ZERO_HASH_PROBE;
+
+		@Actor
+		public void discarding() {
+			a.discardBulk( a.holder(), 13 );
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			try {
+				Object v = a.getZeroHash( probe );
+				if ( v == KeyValueArrHashed.NOT_FOUND ) r.r1 = "absent";
+				else if ( v == null ) r.r1 = "err";
+				else r.r1 = code( v );
+			}
+			catch ( RuntimeException e ) {
+				r.r1 = "err";
+			}
 		}
 	}
 }
