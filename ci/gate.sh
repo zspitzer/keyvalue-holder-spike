@@ -124,8 +124,10 @@ case "$GATE" in
 	# The arm shapes with bind() never called, so getArm() takes its unbound branch - no EPOCH load, no acquireFence.
 	# Every arm number this phase has produced is a seqlock number; Phase 9's census says the hot scopes are unbound,
 	# so the ARM_THRESHOLD decision has to come from here. scanHit/scanMissPhase2Unbound is the baseline the delta is
-	# drawn against, not scanHitPhase2.
-	arm3unbound) CELLS='ScanBench\.(scanHit|scanMiss)(Phase2Unbound|ArmLiveUnbound|ArmFloorUnbound)$'; SWEEP=5,13,50,100 ;;
+	# drawn against, not scanHitPhase2. Flat alternation on purpose - the shard splitter cuts at the first
+	# paren group and shards only what is inside it, so a two-group filter slices to 2 cells and shards 2..N
+	# never launch (r64). Listing every cell keeps the width at 6 and lets SHARDS=4 use all four files.
+	arm3unbound) CELLS='ScanBench\.(scanHitPhase2Unbound|scanMissPhase2Unbound|scanHitArmLiveUnbound|scanMissArmLiveUnbound|scanHitArmFloorUnbound|scanMissArmFloorUnbound)$'; SWEEP=5,13,50,100 ;;
 
 	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete)" >&2; exit 1 ;;
 esac
@@ -327,12 +329,16 @@ if [ "$SHARDS" -gt 1 ]; then
 	# the launcher sliced it, from the same INNER split. A short capture here means a cell died in @Setup.
 	for (( i=0; i<SHARDS; i++ )) do
 		part="$OUT/$TAG-shard$i.txt"
-		[ -f "$part" ] || { echo "::error::shard $i produced no file at all"; GRID_OK=0; continue; }
-		got=$( measured_rows "$part" )
-		# the shard's own width is what it was handed; GROUP is the slice size, and the last shard may take
-		# fewer. Recompute from the same CELL_ARR/GROUP the launcher built rather than guessing.
+		# The launcher skips a shard whose slice is empty (`[ -n "$PART" ] || continue`), which happens
+		# whenever ceil(cells/SHARDS)*(SHARDS-1) >= cells - 6 cells at SHARDS=4 leaves shard3 nothing. That
+		# is a skipped shard, not a dead one, so compute the width first and only demand a file when it ran.
 		sliced=$(( ${#CELL_ARR[@]} < (i+1)*GROUP ? ${#CELL_ARR[@]} : (i+1)*GROUP ))
 		sliced=$(( sliced - i*GROUP ))
+		[ "$sliced" -gt 0 ] || continue
+		[ -f "$part" ] || { echo "::error::shard $i produced no file at all (slice of $sliced cells)"; GRID_OK=0; continue; }
+		got=$( measured_rows "$part" )
+		# GROUP is the slice size, so want is this shard's share of the sweep, recomputed from the same
+		# CELL_ARR/GROUP the launcher built rather than guessed.
 		want=$(( sliced * SWEEP_N ))
 		if [ "$got" -lt "$want" ]; then
 			echo "::error::$part measured $got cell/size rows, expected $want ($sliced cells x $SWEEP_N sizes)"
