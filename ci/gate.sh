@@ -109,18 +109,18 @@ case "$GATE" in
 	# every size the port decision reads: 5 and 13 are the hot path, 50 is where the arm's margin opens up.
 	# Sharding walks the alternation at paren depth 0, so these are flat lists: a nested group makes every shard
 	# carry the rest of the set, which costs wall time without changing the cell set the proof checks.
-	arm3branch) CELLS='ScanBench\.(scanHitArmLive|scanMissArmLive|scanHitArmNull|scanMissArmNull|scanHitArmMixed|scanMissArmMixed|scanHitPhase2|scanMissPhase2)$'; SWEEP=5,13,50,64,256,1000 ;;
+	indexBranch) CELLS='ScanBench\.(scanHitArmLive|scanMissArmLive|scanHitArmNull|scanMissArmNull|scanHitArmMixed|scanMissArmMixed|scanHitPhase2|scanMissPhase2)$'; SWEEP=5,13,50,64,256,1000 ;;
 	# Leg B's read, beside both baselines in one capture: the always-on floor index against the scan and against
 	# the bare sidecar, so the branch cost and the probe cost are read off the same run.
-	arm3floor)  CELLS='ScanBench\.(scanHitArmFloor|scanMissArmFloor|scanHitPhase2|scanMissPhase2|scanHitSidecar|scanMissSidecar)$'; SWEEP=5,13,50 ;;
+	indexFloor)  CELLS='ScanBench\.(scanHitArmFloor|scanMissArmFloor|scanHitPhase2|scanMissPhase2|scanHitSidecar|scanMissSidecar)$'; SWEEP=5,13,50 ;;
 	# Construction. The crossover the phase-12 spec needs is here rather than in the read gate: `refillHolderBare`
 	# (recycled target, ordinary puts) against `populateHolderCursor` (recycled target, cursor fill) is the point
 	# where batch prefill stops paying, and the floor columns price what leg B trades the branch for.
-	arm3build) CELLS='PopulateBench\.(populate(HolderCursor|HolderCold|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|CursorSidecarInterleavedPublishing|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
+	indexBuild) CELLS='PopulateBench\.(populate(HolderCursor|HolderCold|CursorSidecar|CursorSidecarInterleaved|FloorSidecarInterleaved)|refill(HolderBare|CursorSidecar|CursorSidecarInterleaved|CursorSidecarInterleavedPublishing|FloorSidecarInterleaved))$'; SWEEP=5,8,13,30,50,100 ;;
 	# Deletes. `deleteReinsertShuffled` is the honest one - the sequential cursor lets the predictor fold the
 	# probe. `removePhase2` rides along as today's cost, and the half-dead reads are the degradation a delete-heavy
 	# scope lives with.
-	arm3delete) CELLS='ScanBench\.(deleteReinsertSidecar|deleteReinsertShuffled|scanHalfDeadAlive|scanHalfDeadGone|scanMissSidecar|removePhase2)$'; SWEEP=50,128,512,1000 ;;
+	indexDelete) CELLS='ScanBench\.(deleteReinsertSidecar|deleteReinsertShuffled|scanHalfDeadAlive|scanHalfDeadGone|scanMissSidecar|removePhase2)$'; SWEEP=50,128,512,1000 ;;
 	# The arm shapes with bind() never called, so getArm() takes its unbound branch - no EPOCH load, no acquireFence.
 	# Every arm number this phase has produced is a seqlock number; Phase 9's census says the hot scopes are unbound,
 	# so the INDEX_THRESHOLD decision has to come from here. scanHit/scanMissPhase2Unbound is the baseline the delta is
@@ -131,7 +131,7 @@ case "$GATE" in
 	# covered: the hit path is a wash at 13 (+0.03 through the holder) and they are the two candidate
 	# cut-offs. 8 is the capacityFor band edge (16 -> 32 slots). This gate is now INDEX_THRESHOLD's read
 	# half as well as legs A/B, so its sweep is the union of both questions rather than the old 5/13/50/100.
-	arm3unbound) CELLS='ScanBench\.(scanHitPhase2Unbound|scanMissPhase2Unbound|scanHitArmLiveUnbound|scanMissArmLiveUnbound|scanHitArmFloorUnbound|scanMissArmFloorUnbound)$'; SWEEP=5,8,13,16,20,50,100 ;;
+	indexRead) CELLS='ScanBench\.(scanHitPhase2Unbound|scanMissPhase2Unbound|scanHitArmLiveUnbound|scanMissArmLiveUnbound|scanHitArmFloorUnbound|scanMissArmFloorUnbound)$'; SWEEP=5,8,13,16,20,50,100 ;;
 	# INDEX_THRESHOLD's allocation half. `holder` and `sidecar` are the two columns, so `sidecar - holder`
 	# at each n IS the bytes the threshold trades against. The sweep carries the band boundaries
 	# capacityFor actually steps on (8/16/32 -> 16/32/64 slots), not the ones a hand table guessed:
@@ -140,7 +140,7 @@ case "$GATE" in
 	footprint) CELLS='FootprintBench\.(holder|sidecar)$'; SWEEP=3,5,8,13,16,20,30,50 ;;
 
 
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete|footprint)" >&2; exit 1 ;;
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|indexBranch|indexFloor|indexBuild|indexRead|indexDelete|footprint)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then

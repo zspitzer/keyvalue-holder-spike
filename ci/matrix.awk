@@ -61,7 +61,7 @@ BEGIN {
 # Column POSITIONS are read from the `Benchmark  (seed)  (size)  Mode  Cnt  Score  Error  Units`
 # header rather than hard-coded at $2/$5/$7. A one-param bench puts `size` at $2; a two-param bench
 # (`ScanBench` takes `(seed, size)`) puts it at $3 and shifts Score to $6. Hard-coding made every
-# phase-12 ScanBench capture parse as an empty grid, and the `arm3*` cells are the two-param shape.
+# phase-12 ScanBench capture parse as an empty grid, and the `index*` gate captures are the two-param shape.
 # java on Windows writes CRLF; the tee'd banner is LF. Normalise before any field comparison, or every
 # tail row silently fails `$NF == "ns/op"` and the whole capture parses as empty.
 { sub( /\r$/, "", $0 ) }
@@ -175,7 +175,7 @@ function armOf( name,   i, tail ) {
 	for ( i = 1; i <= narm; i++ ) if ( suffix[ i ] == tail ) return i
 	return 0
 }
-# `scanHalfDead*` is the tombstone-degradation pair from `gate arm3delete`: it has no Hit/Miss
+# `scanHalfDead*` is the tombstone-degradation pair from `gate indexDelete`: it has no Hit/Miss
 # prefix of its own, so it needs an explicit alternative or every row silently maps to 0.
 #
 # The table a method belongs to, taken off the same prefix armOf() strips: getHit, getMiss,
