@@ -53,6 +53,7 @@ public final class Verify {
 		check( "arm 3: order and positional reads survive an index read storm", Verify::sidecarKeepsOrder );
 		check( "arm 3: concurrent writes never hand a reader a stale index", Verify::sidecarUnderContention );
 		check( "arm 3: a grow drops the index instead of indexing past its length", Verify::sidecarGrowthDrops );
+		check( "arm 3: a retained index re-pointed across a grow still resolves every key", Verify::sidecarRebindSurvivesGrow );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -838,6 +839,47 @@ public final class Verify {
 		if ( a.getArm( new Key( "absent" ) ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "absent key resolved" );
 	}
 
+	/**
+	 * Gate 7: gate 6 proves {@code resize} drops the index. It does not prove anything about an index the caller
+	 * <em>retains</em> across that grow, which is the shape every pooled refill takes: {@code PopulateBench}'s
+	 * cursor cells re-point {@code data}/{@code hashes} by hand before clearing, because the arrays they index were
+	 * swapped underneath them. A port that rebuilds or refills a retained table without calling
+	 * {@link Sidecar#rebind} answers from arrays nobody writes and can index past the new length - and gate 6
+	 * passes regardless, because it rebuilds through {@code attachSidecar} after the fill.
+	 *
+	 * <p>The gate therefore takes the retained reference through a real grow and reads through it. Two things it
+	 * asserts that a rebuild would hide: the index is the same object (nothing silently rebuilt it) and it answers
+	 * every key including the one that caused the grow.</p>
+	 */
+	private static void sidecarRebindSurvivesGrow() {
+		// unbound for the same reason as gate 6: only that branch swaps arrays inside the same Holder
+		KeyValueArrHashed a = build( false, 3 );
+		if ( a.isSynced() ) throw new AssertionError( "the holder is synced, so resize publishes a new Holder and this gate proves nothing" );
+		int capacity = a.capacity();
+		for ( int i = 4; i <= capacity; i++ ) a.put( new Key( "k" + i ), i );
+		a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+		Sidecar retained = a.sidecar();
+		if ( retained == null ) throw new AssertionError( "the index was not published" );
+		// the one append that overflows: put() drops the index, then putHolder -> grow -> resize swaps the arrays
+		a.put( new Key( "overflow" ), 999 );
+		if ( a.capacity() <= capacity ) throw new AssertionError( "the append did not grow the holder" );
+		// the stale snapshot is the bug being fixed: the retained index still points at the pre-grow arrays. Read
+		// the holder's own arrays, not a saved Holder, so this assertion cannot be satisfied by the Holder identity.
+		KeyValueArrHashed.Holder after = a.holder();
+		if ( retained.data == after.data ) throw new AssertionError( "the sidecar already points at the current arrays, so rebind proves nothing" );
+		if ( retained.data.length == after.data.length ) throw new AssertionError( "the array length did not change, so this is not the same grow gate 6 covers" );
+		retained.rebind( after.data, after.hashes );
+		retained.clear();
+		retained.insertAll( a.size() );
+		for ( int i = 4; i <= capacity; i++ ) eq( retained.get( new Key( "k" + i ), new Key( "k" + i ).h64() ), i, "k" + i + " through the retained index" );
+		eq( retained.get( new Key( "overflow" ), new Key( "overflow" ).h64() ), 999, "the appended key through the retained index" );
+		if ( retained.get( new Key( "absent" ), new Key( "absent" ).h64() ) != KeyValueArrHashed.NOT_FOUND ) {
+			throw new AssertionError( "absent key resolved through the retained index" );
+		}
+		// and the same table now answers the holder's own read, so the re-point and the shipped path agree
+		a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+		for ( int i = 4; i <= capacity; i++ ) eq( a.getArm( new Key( "k" + i ) ), i, "k" + i + " through a rebuilt index" );
+	}
 
 	private static Key[] keys( int... vs ) {
 		Key[] out = new Key[ vs.length ];

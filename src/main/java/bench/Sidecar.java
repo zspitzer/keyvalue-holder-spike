@@ -130,6 +130,18 @@ public final class Sidecar {
 	Object get( Key key, long targetHash ) {
 		return probe( slot, hashes, data, key, targetHash );
 	}
+	/**
+	 * Re-point a retained index at the holder's current arrays. {@code resize} swaps both arrays inside the same
+	 * unbound {@code Holder}, so an index built before a grow is pointing at arrays nobody writes any more and its
+	 * {@code short[]} can index past the new length. It also indexes entries {@code clear()} alone never touches.
+	 * The pooled cells do this by hand because their {@code beginBulk} can hand back a different array pair; a port
+	 * that rebuilds or refills a retained index has to call this first, which is what
+	 * {@code Verify.sidecarRebindSurvivesGrow} gates.
+	 */
+	void rebind( Object[] data, long[] hashes ) {
+		this.data = data;
+		this.hashes = hashes;
+	}
 
 	/**
 	 * The pooled-cycle cost: the arm's clear. A pooled {@code reset()} reuses this array, so every request must

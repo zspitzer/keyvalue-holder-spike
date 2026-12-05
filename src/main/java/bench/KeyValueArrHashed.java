@@ -178,6 +178,11 @@ public final class KeyValueArrHashed {
 		return h.hashes.length;
 	}
 
+	/** SPIKE ONLY - the current holder, so a gate can re-point a retained index after a grow. */
+	Holder holder() {
+		return h;
+	}
+
 	/**
 	 * The unbound read, at every {@code n}: a direct scalar scan. Read round 25 - the mask loses on hits at every size
 	 * the sweep runs (5.21 vs 2.84 ns at n=5, 9.85 vs 5.95 at n=50) and ties on misses, because a hit breaks around
