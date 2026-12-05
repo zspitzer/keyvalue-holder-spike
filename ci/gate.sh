@@ -328,9 +328,11 @@ expected_rows() {  # $1 = the regex a given java invocation actually ran
 # `measured_rows <file>` prints how many distinct (cell, size) result rows a capture holds. The size column is
 # found by position rather than assumed: a ScanBench row carries a `seed` between the name and the size, a
 # PopulateBench row does not, so `$3` is the size on one and `avgt` on the other. Take the token before `avgt`
-# in both cases. The name class includes digits because `removePhase2` is a real cell.
+# in both cases. The name class includes digits because `removePhase2` is a real cell. Add a bench class here
+# when a gate points at it - the alternation is what decides a row exists, and `FootprintBench` rows were
+# invisible to it until r66 failed every footprint leg on a 0-row grid.
 measured_rows() {
-	awk '/^(PopulateBench|ScanBench)\.[a-zA-Z0-9_]+ /{
+	awk '/^(PopulateBench|ScanBench|FootprintBench)\.[a-zA-Z0-9_]+ /{
 		for ( i=1; i<=NF; i++ ) if ( $i == "avgt" ) { print $1, $(i-1); break }
 	}' "$1" | sort -u | grep -c . || true
 }
