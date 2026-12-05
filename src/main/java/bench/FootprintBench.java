@@ -78,7 +78,7 @@ public class FootprintBench {
 	/**
 	 * The holder plus arm 3's index: the arm's whole allocation beyond the pair arrays is one {@code short[]} of
 	 * {@link Sidecar#capacityFor( int, int )} slots, no object per entry. Sized from the same rule the read cells
-	 * allocate with, so {@code sidecar - holder} here is exactly the bytes {@code ARM_THRESHOLD} is trading against
+	 * allocate with, so {@code sidecar - holder} here is exactly the bytes {@code INDEX_THRESHOLD} is trading against
 	 * the scan it removes.
 	 * <p>
 	 * Built inside the op, not in setup, because the gc profiler only sees what the op allocates. The holder is

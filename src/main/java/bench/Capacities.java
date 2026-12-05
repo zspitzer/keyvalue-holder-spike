@@ -9,7 +9,7 @@ package bench;
  * capture with the capacities in its banner can be re-read against a later impl; one without cannot.
  * <p>
  * The {@code sidecar} line is the same guard for arm 3's table: {@code FootprintBench.sidecar} and every read cell
- * size it through {@link Sidecar#capacityFor( int, int )}, so {@code ARM_THRESHOLD} is quoted from the capacity those
+ * size it through {@link Sidecar#capacityFor( int, int )}, so {@code INDEX_THRESHOLD} is quoted from the capacity those
  * cells actually allocated. Printing both on one line is deliberate - for a presized scope the two land on the same
  * power of two, and a banner showing only one would hide that.
  * <p>

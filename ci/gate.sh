@@ -123,13 +123,20 @@ case "$GATE" in
 	arm3delete) CELLS='ScanBench\.(deleteReinsertSidecar|deleteReinsertShuffled|scanHalfDeadAlive|scanHalfDeadGone|scanMissSidecar|removePhase2)$'; SWEEP=50,128,512,1000 ;;
 	# The arm shapes with bind() never called, so getArm() takes its unbound branch - no EPOCH load, no acquireFence.
 	# Every arm number this phase has produced is a seqlock number; Phase 9's census says the hot scopes are unbound,
-	# so the ARM_THRESHOLD decision has to come from here. scanHit/scanMissPhase2Unbound is the baseline the delta is
+	# so the INDEX_THRESHOLD decision has to come from here. scanHit/scanMissPhase2Unbound is the baseline the delta is
 	# drawn against, not scanHitPhase2. Flat alternation on purpose - the shard splitter cuts at the first
 	# paren group and shards only what is inside it, so a two-group filter slices to 2 cells and shards 2..N
 	# never launch (r64). Listing every cell keeps the width at 6 and lets SHARDS=4 use all four files.
 	arm3unbound) CELLS='ScanBench\.(scanHitPhase2Unbound|scanMissPhase2Unbound|scanHitArmLiveUnbound|scanMissArmLiveUnbound|scanHitArmFloorUnbound|scanMissArmFloorUnbound)$'; SWEEP=5,13,50,100 ;;
+	# INDEX_THRESHOLD's allocation half. `holder` and `sidecar` are the two columns, so `sidecar - holder`
+	# at each n IS the bytes the threshold trades against. The sweep carries the band boundaries
+	# capacityFor actually steps on (8/16/32 -> 16/32/64 slots), not the ones a hand table guessed:
+	# 3,5 price the 16-slot band, 13 the 32-slot, 30 the 64-slot. The ns columns are noise here - read
+	# `gc.alloc.rate.norm` off the -prof gc blocks, which is the answer, not the timing.
+	footprint) CELLS='FootprintBench\.(holder|sidecar)$'; SWEEP=3,5,8,13,16,20,30,50 ;;
 
-	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete)" >&2; exit 1 ;;
+
+	*) echo "unknown gate '$GATE' (stride2|mask|miss|overwrite|shape|bound100|converted|delete|empty|keys|populate|populateLazy|populatePresize|populateThesis|refill|arm3branch|arm3floor|arm3build|arm3unbound|arm3delete|footprint)" >&2; exit 1 ;;
 esac
 
 if [ ! -f "$JAR" ]; then
