@@ -771,6 +771,125 @@ public final class KeyValueStress {
 			catch ( RuntimeException e ) {
 				r.r1 = "err";
 			}
+	}
+
+	// ---- publishSlot: count advancing per slot, on a holder that was never unpublished ----
+	//
+	// Phase 9's fix in core publishes a slow-lane fill from slot 1: `StructImpl.Batch.publishSlot()` writes
+	// `x.count = i + 1` per slot with NO fence and NO epoch bump, on a holder `bulkHolder` accepted while it was
+	// empty. Before the fix, `count` stayed 0 until `commit()`, so a concurrent reader scanned `[0,0)` and saw an
+	// empty scope. Now it scans `[0, count)` over a range the writer is actively filling - and unlike `put`'s
+	// append path, nothing fences the pair against the `count` that advertises it.
+	//
+	// `AppendPublishVsGet` is not this arm. There the writer goes through `put`, which is one writer under a
+	// lazy lock. Here there is no lock and no ordering store - just `data[2i]`, `data[2i+1]`, `hashes[i]`, then
+	// `count = i + 1`. On x86 the stores retire in order and this looks benign; on ARM the `count` store can be
+	// observed before the pair it advertises, which is a reader matching a hash and loading a null value.
+	//
+	// The reader is `!synced -> scanSmall` on purpose. Any `bind()` in the reader hands it `getBound`'s
+	// validating seqlock and masks the tear - the trap `of(n)` set for `DiscardVsGet` and gate 7 set for the
+	// retained index. `unbound()` is the only constructor here.
+	//
+	// The published key is the LAST slot, so the window is the whole fill rather than one store. The writer starts
+	// from whatever `count` it finds, so repeated iterations extend the fill instead of racing over the same slot.
+	@JCStressTest
+	@Description( "publishSlot advances count per slot with no fence: a mid-fill scan must never see a slot the count advertises with a null pair" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "the count had not reached the published slot, so the scan never looked at it" )
+	@Outcome( id = "filled", expect = ACCEPTABLE, desc = "the pair and the count that advertises it were both visible" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "the count advertised a slot whose pair was not written yet" )
+	@Outcome( id = "err", expect = FORBIDDEN, desc = "the scan threw" )
+	@State
+	public static class PublishVsGet {
+
+		// UNBOUND, and sized so the fill never grows: a `resize` publishes a new snapshot by construction and would
+		// mask the window with a legitimate ordering.
+		// UNBOUND, and sized so the fill never grows: a `resize` publishes a new snapshot by construction and would
+		// mask the window with a legitimate ordering.
+		final KeyValueArrHashed a = unbound( 4 );
+
+		// The fill wraps rather than growing. `beginBulk` ensures capacity once, so an unclamped writer walks off
+		// `hashes` after `capacity` iterations - an ArrayIndexOutOfBounds in the WRITER, which jcstress reports as a
+		// crash and which says nothing about the tear. Growing instead would call `ensureCapacity` on an unbound
+		// holder, and that swaps the arrays, which is precisely the `resize` drop this arm must not measure.
+		static final int SLOTS = 8;
+
+		@Actor
+		public void publishing() {
+			KeyValueArrHashed.Holder x = a.beginBulk( 16 );
+			int c = x.count;
+			if ( c == SLOTS ) {
+				// Restart at an empty count. Slots [0, SLOTS) are writable and no reader can be looking past that.
+				x.count = 0;
+				return;
+			}
+			// The pair stores, then the count store - the order publishSlot uses, and the one that leaves the pair
+			// unreachable-by-fence. `++c` redder than the pair is the whole point of the arm.
+			x.hashes[ c ] = K13.h64();
+			x.data[ c * 2 ] = K13;
+			x.data[ c * 2 + 1 ] = 13;
+			x.count = ++c;
+		}
+
+		@Actor
+		public void reader( L_Result r ) {
+			try {
+				Object v = code( a.get( K13 ) );
+				if ( "absent".equals( v ) ) r.r1 = "absent";
+				else if ( Integer.valueOf( 13 ).equals( v ) ) r.r1 = "filled";
+				else r.r1 = v;
+			}
+			catch ( RuntimeException e ) {
+				r.r1 = "err";
+			}
+		}
+	}
+
+	//
+	// The same window with the index in it - the shape the port creates, and the arm it gains once `sidecar`
+	// exists in core. It is written now, against a spike sidecar, because the hazard is not the index: it is that
+	// `attachSidecar` builds over `count` and does not bump the epoch, so a reader can load an index built during a
+	// fill that has since advanced. The holder is unbound and `getArm` takes its own `sidecar != null` branch, so
+	// no seqlock validation sits in front of the tear.
+	//
+	// FORBID the two answers no interleaving explains: another key's value, and a null out of a slot the index
+	// claims. ACCEPT "absent" and the pre-attach value - an index built a moment earlier is a legitimate read, and
+	// a stricter set would make this a scheduling test rather than a memory-model one.
+	@JCStressTest
+	@Description( "an index attached over a holder a publishSlot fill is advancing: the probe must never answer another key's value, nor a null" )
+	@Outcome( id = "1", expect = ACCEPTABLE, desc = "k1 answered with its own value" )
+	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "the drop or the fill beat the read" )
+	@Outcome( id = "other", expect = FORBIDDEN, desc = "the index resolved k1 to a pair that is not k1's" )
+	@Outcome( id = "null", expect = FORBIDDEN, desc = "a half-built index, or a torn pair behind a good slot, was published" )
+	@State
+	public static class AttachVsPublish {
+
+		final KeyValueArrHashed a = unbound( 4 );
+
+		@Actor
+		public void publishing() {
+			KeyValueArrHashed.Holder x = a.beginBulk( 16 );
+			int c = x.count;
+			if ( c == PublishVsGet.SLOTS ) {
+				x.count = 0;
+				return;
+			}
+			x.hashes[ c ] = K13.h64();
+			x.data[ c * 2 ] = K13;
+			x.data[ c * 2 + 1 ] = 13;
+			x.count = ++c;
+		}
+
+		@Actor
+		public void attachingReader( L_Result r ) {
+			a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+			Object v = code( a.getArm( K1 ) );
+			if ( "null".equals( v ) ) r.r1 = "null";
+			else if ( "absent".equals( v ) ) r.r1 = "absent";
+			else if ( Integer.valueOf( 1 ).equals( v ) ) r.r1 = "1";
+			else r.r1 = "other";
 		}
 	}
 }
+}
+
+

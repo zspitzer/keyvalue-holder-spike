@@ -67,7 +67,10 @@ done
 EXPECTED_ARMS="BlindAppendVsPublish PublishThenRead AppendPublishVsGet UpdateVsGet
 UpdatePairVsGet GrowthVsGet ConvertVsGet ConvertVsPut DeleteShiftVsPositional IteratorPairVsDelete
 DeleteThenKeysArbiter DeleteCompactionVsKeys DeleteCompactionVsGetAt ResetVsGet WalkVsDelete
-AttachVsGet AttachVsAppend"
+AttachVsGet AttachVsAppend PublishVsGet AttachVsPublish"
+# PublishVsGet/AttachVsPublish cover phase 9's `publishSlot`, which advances `count` per slot on a holder
+# `bulkHolder` accepted while empty - no fence, no epoch bump, and none of `put`'s lazy lock. Appended here
+# on the arms' first green sanity run; see test-output/publish-sanity*.txt.
 # AttachVsGet/AttachVsAppend are gated on two clean `-m sanity -t AttachVs -jvmArgs ...` runs, 18/18 configs
 # each, no failures and no interesting outcomes (test-output/attach-sanity.txt, attach-sanity2.txt).
 # `-jvmArgs` is load-bearing: without it jcstress plans the full VM-config matrix and the same two arms take
