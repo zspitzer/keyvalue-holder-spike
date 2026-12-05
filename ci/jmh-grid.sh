@@ -69,7 +69,10 @@ echo "# sweep=$SWEEP"
 # mirrors ArgumentImpl.java:95 by hand, so if Lucee changes the rule these numbers move without the
 # cells changing. Recording them is what lets a capture be re-read against a later impl - the same
 # reason the vector line above exists. A figure without its capacity is not re-checkable.
-echo "# capacities=$(java -cp "$JAR" bench.Capacities $SWEEP 2>/dev/null || echo 'unavailable - see SizingBench.shippedCapacity')"
+# bench.Capacities prints two lines (holder and arm-3 sidecar tables), and a newline inside a
+# `key=value` banner would split it into a second, unparseable row - so they are joined with a
+# separator and stay on one line.
+echo "# capacities=$(java -cp "$JAR" bench.Capacities $SWEEP 2>/dev/null | tr '\n' ';' | sed 's/;$//' || echo 'unavailable - see SizingBench.shippedCapacity')"
 echo "# cells=$CELLS"
 echo "# forks=$F warmup=$WI x $W, measure=$I x $R"
 echo

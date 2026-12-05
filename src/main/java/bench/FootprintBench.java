@@ -28,7 +28,7 @@ import org.openjdk.jmh.infra.Blackhole;
 @Fork( 3 )
 public class FootprintBench {
 
-	@Param( { "3", "5", "13", "30", "50" } )
+	@Param( { "3", "5", "13", "30", "50", "100", "256", "512" } )
 	int size;
 
 	Key[] keys;
@@ -72,6 +72,26 @@ public class FootprintBench {
 		MapArr a = new MapArr( size < 16 ? 16 : size * 2, false, MapArr.Shape.CHM );
 		for ( int i = 0; i < size; i++ ) a.put( keys[ i ], 1 );
 		a.bind();
+		bh.consume( a );
+	}
+
+	/**
+	 * The holder plus arm 3's index: the arm's whole allocation beyond the pair arrays is one {@code short[]} of
+	 * {@link Sidecar#capacityFor( int, int )} slots, no object per entry. Sized from the same rule the read cells
+	 * allocate with, so {@code sidecar - holder} here is exactly the bytes {@code ARM_THRESHOLD} is trading against
+	 * the scan it removes.
+	 * <p>
+	 * Built inside the op, not in setup, because the gc profiler only sees what the op allocates. The holder is
+	 * presized to {@code size * 2} so neither cell pays a growth copy, which is what makes the difference the index
+	 * alone.
+	 */
+	@Benchmark
+	public void sidecar( Blackhole bh ) {
+		KeyValueArrHashed a = new KeyValueArrHashed( size * 2 );
+		for ( int i = 0; i < size; i++ ) a.put( keys[ i ], 1 );
+		a.bind();
+		KeyValueArrHashed.Holder x = a.holder();
+		bh.consume( Sidecar.build( x.data, x.hashes, a.size(), Sidecar.capacityFor( a.size(), 0 ) ) );
 		bh.consume( a );
 	}
 
