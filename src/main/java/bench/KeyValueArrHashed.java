@@ -909,6 +909,9 @@ public final class KeyValueArrHashed {
 			h = new Holder( nd, nh, count, epoch, map );
 			return;
 		}
+		// the index describes the OLD capacity and the old arrays, so it cannot survive the swap. Dropping costs
+		// one store; keeping it answers from a table that indexes past its own length at the next grow.
+		dropIndex( x );
 		x.data = nd;
 		x.hashes = nh;
 		x.count = count;

@@ -52,6 +52,7 @@ public final class Verify {
 		check( "arm 3: reset() clears the index and every key misses", Verify::sidecarResetClears );
 		check( "arm 3: order and positional reads survive an index read storm", Verify::sidecarKeepsOrder );
 		check( "arm 3: concurrent writes never hand a reader a stale index", Verify::sidecarUnderContention );
+		check( "arm 3: a grow drops the index instead of indexing past its length", Verify::sidecarGrowthDrops );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -810,6 +811,33 @@ public final class Verify {
 		}
 		if ( wrong[ 0 ] > 0 ) throw new AssertionError( wrong[ 0 ] + " stale-index reads out of the seqlock arm" );
 	}
+
+	/**
+	 * Gate 6: growth swaps the arrays inside the same holder, so an index built over the old capacity has to go.
+	 * Fill to capacity-1, index it, then take exactly one append - that append both drops the index (every write
+	 * does) and schedules the grow, so the gate is that the resize itself leaves nothing behind. A gate that
+	 * indexed a half-full holder and then appended n times would pass without ever reaching {@code resize}.
+	 */
+	private static void sidecarGrowthDrops() {
+		// unbound on purpose: only the unbound branch of resize swaps arrays in place. A bound holder publishes a
+		// NEW Holder, whose sidecar is null by construction, so a bound gate passes whatever resize does.
+		KeyValueArrHashed a = build( false, 3 );
+		int capacity = a.capacity();
+		for ( int i = 4; i <= capacity; i++ ) a.put( new Key( "k" + i ), i );
+		if ( a.size() != capacity ) throw new AssertionError( "expected " + capacity + " entries, got " + a.size() );
+		a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+		if ( !a.hasIndex() ) throw new AssertionError( "the index was not published" );
+		// the one append that overflows: `put` drops the index, then `putHolder` calls grow -> resize
+		a.put( new Key( "overflow" ), 999 );
+		if ( a.capacity() <= capacity ) throw new AssertionError( "the append did not grow the holder" );
+		if ( a.hasIndex() ) throw new AssertionError( "the index survived the grow" );
+		// and the rebuilt index answers every key, old and new, across the swapped arrays
+		a.attachSidecar( Sidecar.capacityFor( a.size(), 0 ) );
+		for ( int i = 4; i <= capacity; i++ ) eq( a.getArm( new Key( "k" + i ) ), i, "k" + i + " after the grow" );
+		eq( a.getArm( new Key( "overflow" ) ), 999, "the appended key after the grow" );
+		if ( a.getArm( new Key( "absent" ) ) != KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "absent key resolved" );
+	}
+
 
 	private static Key[] keys( int... vs ) {
 		Key[] out = new Key[ vs.length ];
