@@ -771,6 +771,7 @@ public final class KeyValueStress {
 			catch ( RuntimeException e ) {
 				r.r1 = "err";
 			}
+		}
 	}
 
 	// ---- publishSlot: count advancing per slot, on a holder that was never unpublished ----
@@ -803,14 +804,18 @@ public final class KeyValueStress {
 
 		// UNBOUND, and sized so the fill never grows: a `resize` publishes a new snapshot by construction and would
 		// mask the window with a legitimate ordering.
-		// UNBOUND, and sized so the fill never grows: a `resize` publishes a new snapshot by construction and would
-		// mask the window with a legitimate ordering.
 		final KeyValueArrHashed a = unbound( 4 );
 
 		// The fill wraps rather than growing. `beginBulk` ensures capacity once, so an unclamped writer walks off
 		// `hashes` after `capacity` iterations - an ArrayIndexOutOfBounds in the WRITER, which jcstress reports as a
 		// crash and which says nothing about the tear. Growing instead would call `ensureCapacity` on an unbound
 		// holder, and that swaps the arrays, which is precisely the `resize` drop this arm must not measure.
+		//
+		// The wrap does not clear the pairs, so a slot the fill has written once stays `filled` for the life of the
+		// `@State`: after the first pass through [4,8) the writer only ever rewrites slots that already hold K13, and
+		// the `null` outcome needs a pair that was never written. The window is therefore first-pass-per-state, which
+		// is plenty across millions of states but means a green run is not evidence the window is rare - it is
+		// evidence the state was warm. Same trap the discard arms hit twice.
 		static final int SLOTS = 8;
 
 		@Actor
@@ -889,7 +894,6 @@ public final class KeyValueStress {
 			else r.r1 = "other";
 		}
 	}
-}
 }
 
 
