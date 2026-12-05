@@ -127,7 +127,11 @@ case "$GATE" in
 	# drawn against, not scanHitPhase2. Flat alternation on purpose - the shard splitter cuts at the first
 	# paren group and shards only what is inside it, so a two-group filter slices to 2 cells and shards 2..N
 	# never launch (r64). Listing every cell keeps the width at 6 and lets SHARDS=4 use all four files.
-	arm3unbound) CELLS='ScanBench\.(scanHitPhase2Unbound|scanMissPhase2Unbound|scanHitArmLiveUnbound|scanMissArmLiveUnbound|scanHitArmFloorUnbound|scanMissArmFloorUnbound)$'; SWEEP=5,13,50,100 ;;
+	# 16 and 20 are in the sweep because INDEX_THRESHOLD has to choose between them and neither was
+	# covered: the hit path is a wash at 13 (+0.03 through the holder) and they are the two candidate
+	# cut-offs. 8 is the capacityFor band edge (16 -> 32 slots). This gate is now INDEX_THRESHOLD's read
+	# half as well as legs A/B, so its sweep is the union of both questions rather than the old 5/13/50/100.
+	arm3unbound) CELLS='ScanBench\.(scanHitPhase2Unbound|scanMissPhase2Unbound|scanHitArmLiveUnbound|scanMissArmLiveUnbound|scanHitArmFloorUnbound|scanMissArmFloorUnbound)$'; SWEEP=5,8,13,16,20,50,100 ;;
 	# INDEX_THRESHOLD's allocation half. `holder` and `sidecar` are the two columns, so `sidecar - holder`
 	# at each n IS the bytes the threshold trades against. The sweep carries the band boundaries
 	# capacityFor actually steps on (8/16/32 -> 16/32/64 slots), not the ones a hand table guessed:
