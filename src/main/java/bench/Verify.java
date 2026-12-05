@@ -54,6 +54,12 @@ public final class Verify {
 		check( "arm 3: concurrent writes never hand a reader a stale index", Verify::sidecarUnderContention );
 		check( "arm 3: a grow drops the index instead of indexing past its length", Verify::sidecarGrowthDrops );
 		check( "arm 3: a retained index re-pointed across a grow still resolves every key", Verify::sidecarRebindSurvivesGrow );
+		// the ported shape, gated where Sidecar cannot describe it - see IndexPort's class comment
+		check( "port: every entry is indexed and found, so the table is not left zero-filled", Verify::portIndexesEveryEntry );
+		check( "port: two keys whose hashes collide on a slot both resolve", Verify::portSlotCollisionStraddle );
+		check( "port: an absent key answers NOT_FOUND without sweeping the table", Verify::portMissExitsOnEmpty );
+		check( "port: capacityFor matches the shipped table and the ceiling refuses cleanly", Verify::portCeilingAndCapacity );
+		check( "port: the index answers nothing once the holder's pairs are cleared", Verify::portStaleTableAnswersNothing );
 
 		if ( fails > 0 ) {
 			System.out.println( "FAIL: " + fails );
@@ -899,5 +905,146 @@ public final class Verify {
 
 	private static void eq( Object a, Object b, String what ) {
 		if ( !a.equals( b ) ) throw new AssertionError( what + ": " + a + " != " + b );
+	}
+
+	// ---------------------------------------------------------------- ported Index gates
+	// These run against IndexPort, the byte-equivalent copy of KeyValueHolder.Index. They exist because the port
+	// shipped green and broken: at INDEX_THRESHOLD = 32 no CFML test builds an index, so nothing in Lucee's suite
+	// can catch a zero-filled table or a dropped colliding slot. Each gate below fails on the exact bug it names.
+
+	/**
+	 * The bug that shipped: {@code new short[]} is zero-filled and 0 is a valid entry index, so omitting
+	 * {@code Arrays.fill( slot, EMPTY )} makes every slot read as "entry 0 present". {@code insertSlot} then takes the
+	 * occupied branch on its first probe and writes nothing - measured at 1 of 40 entries indexed. Every key is then
+	 * reported absent while sitting in {@code data[]}.
+	 */
+	private static void portIndexesEveryEntry() {
+		int n = 40;
+		long[] hashes = new long[ n ];
+		Object[] data = new Object[ n * 2 ];
+		Key[] keys = new Key[ n ];
+		for ( int i = 0; i < n; i++ ) {
+			keys[ i ] = new Key( "a" + ( i + 1 ) );
+			hashes[ i ] = keys[ i ].h64();
+			data[ i * 2 ] = keys[ i ];
+			data[ i * 2 + 1 ] = i + 1;
+		}
+		short[] slot = IndexPort.build( hashes, n );
+		if ( slot == null ) throw new AssertionError( "build refused n=40, which is under the ceiling" );
+		for ( int i = 0; i < n; i++ ) {
+			Object v = IndexPort.probe( slot, hashes, data, n, keys[ i ], hashes[ i ] );
+			if ( v == KeyValueArrHashed.NOT_FOUND ) throw new AssertionError( "key a" + ( i + 1 ) + " indexed but not found" );
+			eq( v, i + 1, "a" + ( i + 1 ) + " resolves to its own value" );
+		}
+	}
+
+	/**
+	 * Gate 1's shape, against the ported insert. Two distinct keys whose hashes land on the same slot must occupy two
+	 * slots: the port's {@code insertSlot} steps forward on an occupied slot. An early return there (which the port had)
+	 * leaves the second key unindexed and the probe walks past it to EMPTY and answers NOT_FOUND.
+	 * <p>
+	 * The two keys share a <em>slot</em>, not a hash. {@code bench.Key.equals} compares {@code h64} only, mirroring
+	 * {@code KeyImpl}'s fast path, so two distinct strings given one hash are indistinguishable in this model and could
+	 * not test anything - the straddle has to come from a slot collision, exactly as {@code sidecarCollisionStraddle}
+	 * gets it.
+	 */
+	private static void portSlotCollisionStraddle() {
+		// hashes that differ but collide on the low bits, so a 16-slot table puts both at the same home slot
+		long h1 = 0x1234L;
+		long h2 = 0x1234L + 16L;
+		Key a = new Key( "alpha", h1 );
+		Key b = new Key( "beta", h2 );
+		long[] hashes = { h1, h2 };
+		Object[] data = { a, "A", b, "B" };
+		short[] slot = IndexPort.build( hashes, 2 );
+		int occupied = 0;
+		for ( short s: slot ) if ( s >= 0 ) occupied++;
+		eq( occupied, 2, "both straddling keys occupy a slot" );
+		eq( IndexPort.probe( slot, hashes, data, 2, a, h1 ), "A", "alpha resolves from the first slot" );
+		eq( IndexPort.probe( slot, hashes, data, 2, b, h2 ), "B", "beta resolves past alpha's slot" );
+	}
+
+	/**
+	 * A miss must exit on the first EMPTY slot, not sweep {@code n}. That is where the arm's win over the scan lives,
+	 * and it is also the behaviour that proves the table has empty slots rather than being zero-filled.
+	 */
+	private static void portMissExitsOnEmpty() {
+		int n = 20;
+		long[] hashes = new long[ n ];
+		Object[] data = new Object[ n * 2 ];
+		for ( int i = 0; i < n; i++ ) {
+			Key k = new Key( "m" + i );
+			hashes[ i ] = k.h64();
+			data[ i * 2 ] = k;
+			data[ i * 2 + 1 ] = i;
+		}
+		short[] slot = IndexPort.build( hashes, n );
+		int empty = 0;
+		for ( short s: slot ) if ( s == IndexPort.EMPTY ) empty++;
+		if ( empty == 0 ) throw new AssertionError( "no EMPTY slot in a table at load factor <= 0.5" );
+		Key absent = new Key( "zzz-absent" );
+		eq( IndexPort.probe( slot, hashes, data, n, absent, absent.h64() ), KeyValueArrHashed.NOT_FOUND, "an absent key misses" );
+		// the point of the name: the probe must stop on the first EMPTY, not sweep the table. A miss that walked
+		// every slot would still answer NOT_FOUND, so the step count is the only thing that pins the behaviour - and
+		// "less than n" is not that assertion, because a table is twice n and a probe that walked n-1 slots passes it.
+		// Compute where the first EMPTY actually sits and require the probe to have stopped exactly there.
+		int mask = slot.length - 1;
+		int pos = ( int ) ( absent.h64() & mask );
+		int firstEmpty = 0;
+		while ( true ) {
+			firstEmpty++;
+			if ( slot[ pos ] == IndexPort.EMPTY ) break;
+			pos = ( pos + 1 ) & mask;
+		}
+		int steps = IndexPort.probeSteps( slot, hashes, data, n, absent, absent.h64() );
+		if ( steps != firstEmpty ) throw new AssertionError( "a miss walked " + steps + " slots but the first EMPTY sits at " + firstEmpty + " of " + slot.length + "; the probe swept or probeSteps drifted from probe" );
+		if ( steps >= slot.length ) throw new AssertionError( "a miss walked the whole " + slot.length + "-slot table" );
+	}
+
+	/**
+	 * The capacity rule and the ceiling, pinned to the shipped numbers: {@code 32 -> 64} is the last size that matches a
+	 * presized holder, {@code 33 -> 128} is where the table diverges, and {@code MAX_INDEX_SLOTS} is 32_768 because a
+	 * {@code short} slot stores an entry index and must stay non-negative at 16_383. Past the ceiling {@code build}
+	 * returns null so the scan answers instead.
+	 */
+	private static void portCeilingAndCapacity() {
+		int[][] want = { { 3, 16 }, { 5, 16 }, { 13, 32 }, { 30, 64 }, { 32, 64 }, { 33, 128 }, { 50, 128 }, { 100, 256 }, { 256, 512 }, { 512, 1024 } };
+		for ( int[] w: want )
+			eq( IndexPort.capacityFor( w[ 0 ] ), w[ 1 ], "capacityFor(" + w[ 0 ] + ")" );
+		eq( IndexPort.capacityFor( 16_384 ), IndexPort.MAX_INDEX_SLOTS, "the largest table is addressable" );
+		// the rejection is on CAPACITY, not count: capacityFor still answers a number past the ceiling, and build is
+		// what refuses it. Asserting a count guard here would pin a shape the spec rejects (next step 6).
+		if ( IndexPort.capacityFor( 16_385 ) <= IndexPort.MAX_INDEX_SLOTS ) throw new AssertionError( "16_385 would fit a short[] table" );
+		if ( IndexPort.build( new long[ 16_385 ], 16_385 ) != null ) throw new AssertionError( "build published a table past the ceiling" );
+		// termination for every int: both n << 1 and cap <<= 1 wrap negative at the top, which would spin forever
+		for ( int huge: new int[] { Integer.MAX_VALUE / 2, Integer.MAX_VALUE / 2 + 1, Integer.MAX_VALUE - 1 } ) {
+			int cap = IndexPort.capacityFor( huge );
+			if ( cap <= 0 || cap > Integer.MAX_VALUE / 2 ) throw new AssertionError( "capacityFor(" + huge + ") = " + cap + ", which is not a usable table size" );
+			if ( IndexPort.build( new long[ 1 ], huge ) != null ) throw new AssertionError( "build accepted " + huge + " entries" );
+		}
+		eq( IndexPort.capacityFor( 0 ), 16, "an empty holder still lands on the floor" );
+	}
+
+	/**
+	 * A stale table must answer nothing rather than answering wrongly. This is the invariant the holder relies on when
+	 * it drops the field instead of mirroring: a table built over a filled holder, then read against cleared pairs, has
+	 * to miss - the {@code cur < count} guard is what keeps it from indexing past the new count.
+	 */
+	private static void portStaleTableAnswersNothing() {
+		int n = 10;
+		long[] hashes = new long[ n ];
+		Object[] data = new Object[ n * 2 ];
+		Key[] keys = new Key[ n ];
+		for ( int i = 0; i < n; i++ ) {
+			keys[ i ] = new Key( "s" + i );
+			hashes[ i ] = keys[ i ].h64();
+			data[ i * 2 ] = keys[ i ];
+			data[ i * 2 + 1 ] = i;
+		}
+		short[] slot = IndexPort.build( hashes, n );
+		Arrays.fill( hashes, 0L );
+		Arrays.fill( data, null );
+		for ( int i = 0; i < n; i++ )
+			eq( IndexPort.probe( slot, hashes, data, 0, keys[ i ], keys[ i ].h64() ), KeyValueArrHashed.NOT_FOUND, "cleared slot " + i + " answers" );
 	}
 }

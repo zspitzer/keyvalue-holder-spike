@@ -26,6 +26,9 @@ jcstress/esults/
 jcstress/jcstress-results-*
 
 # local scratch
+# machine-local checkout paths for the ci/ scripts; committed scripts must not name a path
+# (mirror-drift.sh skips instead of printing one into a CI log)
+ci/local.env
 .scratch-ignore
 
 # jcstress writes its HTML report to ./results by default

@@ -13,6 +13,11 @@ REM part of ci/gate.sh that nothing local has ever run. Prove the cell set befor
 REM stubs java, so this costs one benchmarks.jar -l and never starts a fork.
 call bash ci/prove-sharding.sh > "%HERE%test-output\prove-sharding.txt" 2>&1
 if errorlevel 1 ( type "%HERE%test-output\prove-sharding.txt" & exit /b 1 )
+REM the five port:* gates are only coverage while IndexPort is the same algorithm as the shipped Index. A mirror that
+REM drifts silently still reads as coverage, so this diffs the method bodies against a real checkout. SKIPs (exit 0)
+REM when there is no core checkout, and says so.
+call bash ci/mirror-drift.sh > "%HERE%test-output\mirror-drift.txt" 2>&1
+if errorlevel 1 ( type "%HERE%test-output\mirror-drift.txt" & exit /b 1 )
 "%JAVA_HOME%\bin\java" -cp "%HERE%target\benchmarks.jar" bench.Verify > "%HERE%test-output\verify.txt" 2>&1
 set RC=%errorlevel%
 type "%HERE%test-output\verify.txt"

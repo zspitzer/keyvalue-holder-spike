@@ -59,6 +59,16 @@ on:
         description: 'Sysprops for every fork, e.g. -Dkv.plainHolds=true'
         type: string
         default: ''
+      core_repo:
+        # Empty means the round has no core checkout, so the drift gate SKIPs. Supply it when a port needs
+        # bench.IndexPort proven against the shipped KeyValueHolder rather than trusted on the laptop that wrote it.
+        description: 'owner/repo for the Lucee core checkout, e.g. luzZinger/lucee. Empty skips the drift gate.'
+        type: string
+        default: ''
+      core_ref:
+        description: 'Branch or SHA of the core checkout above. Ignored when core_repo is empty.'
+        type: string
+        default: ''
       shards:
         # auto preserves the historical default. `1` exists for the small-n arms: a delta measured under
         # 4-way JVM contention on a 4-core runner is a delta the runner invented, not one the shape has.
@@ -149,6 +159,30 @@ jobs:
         run: |
           set -euo pipefail
           java -cp target/benchmarks.jar bench.Verify
+
+      # The port:* checks in bench.Verify are only coverage while IndexPort is the same algorithm as the shipped
+      # Index, and a mirror that drifts silently still reads as coverage. The gate needs a core checkout, which a
+      # perf dispatch does not normally have, so it is opt-in: set `core_repo` and `core_ref` and the job fetches
+      # the holder and compares the four method bodies. With neither set it SKIPs on exit 0 and says so in the log,
+      # rather than printing a checkout path that only exists on someone's laptop.
+      - name: core holder for the drift gate
+        if: ${{ inputs.core_repo != '' && inputs.core_ref != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.core_repo }}
+          ref: ${{ inputs.core_ref }}
+          path: core-checkout
+          fetch-depth: 1
+
+      - name: mirror drift
+        run: |
+          set -euo pipefail
+          KV_HOLDER="core-checkout/core/src/main/java/lucee/runtime/type/KeyValueHolder.java"
+          if [ ! -f "$KV_HOLDER" ]; then
+            echo "mirror-drift: SKIP, core_repo/core_ref were set but the checkout has no KeyValueHolder.java"
+            exit 0
+          fi
+          bash ci/mirror-drift.sh "$KV_HOLDER"
 
 
   perf:
