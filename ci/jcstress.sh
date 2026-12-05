@@ -102,9 +102,19 @@ echo "arm coverage: $(echo $named | wc -w) named, all expected arms present"
 #   DiscardVsGet           - discardBulk (KeyValueHolder.java:748-757) zeroes hashes[i], nulls both
 #   DiscardVsZeroHashKey     pair slots, then stores count = 0 with no fence and no epoch bump, so a
 #                            concurrent !synced -> scanSmall read can match a slot mid-teardown and
-#                            answer a null value. Pre-existing: commitValidated already does this
-#                            today, over a window phase 9's per-slot count advance widened from
-#                            [0,0) to [0,n). Both arms go RED at ~25% on a clean tree.
+#                            answer a null value. Both arms go RED on a clean tree, and that is the
+#                            POINT of them: they model the primitive in isolation - an UNSYNCED holder
+#                            handed to a second thread with no setBind(true) - so they prove it is not
+#                            thread-safe. They do NOT model a reachable CFML interleaving:
+#                            setBind(true) is Lucee's publication boundary and runs eagerly at every
+#                            capture site, and bulkHolder (:709) refuses a synced holder outright, so
+#                            a holder another thread can legally read never enters a bulk fill and
+#                            never reaches discardBulk through one. Candidates A and C (count-first,
+#                            pair-nulled-first) were both measured RED - writer-side reordering
+#                            cannot close a reader-side race. No core fix is required; see
+#                            kv-phase-12-prep-port.md section 3. The "~25%" this comment used to
+#                            quote was four samples, never a rate.
+#
 #
 # Surface them WITHOUT letting them mask a real FORBIDDEN hit in another arm.
 #

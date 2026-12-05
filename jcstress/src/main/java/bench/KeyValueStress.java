@@ -692,7 +692,7 @@ public final class KeyValueStress {
 	// indistinguishable from reading a millisecond earlier. That needs an @Arbiter over the post-state, which is a
 	// different arm: see DiscardThenGetArbiter below.
 	@JCStressTest
-	@Description( "discardBulk tears down a populated [0,n): a concurrent scan must never pair a key with another slot's value, nor with a null value" )
+	@Description( "PRIMITIVE-LEVEL, not a CFML-reachable interleaving: discardBulk on an UNSYNCED holder handed to a second thread with no setBind(true). Proves the holder is not thread-safe; bulkHolder refuses synced holders, so no fill path reaches this" )
 	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "the discard won, the scan found nothing" )
 	@Outcome( id = "1", expect = ACCEPTABLE, desc = "the scan completed before the discard reached that slot" )
 	@Outcome( id = "other", expect = FORBIDDEN, desc = "a key resolved to a value another slot owns, or to a null pair" )
@@ -734,7 +734,7 @@ public final class KeyValueStress {
 	// The arm asserts the consequence, not the mechanism: the deserialized key must never be answered with a value
 	// that belongs to one of the holder's live entries.
 	@JCStressTest
-	@Description( "a zero-h64 key (deserialized KeyImpl) scanning a slot the discard just cleared must not inherit that slot's value" )
+	@Description( "PRIMITIVE-LEVEL, not a CFML-reachable interleaving: a zero-h64 key (deserialized KeyImpl) scanning a slot an unsynchronised discard just cleared must not inherit that slot's value" )
 	@Outcome( id = "absent", expect = ACCEPTABLE, desc = "not found, the only correct answer for a key that was never stored" )
 	@Outcome( id = "1", expect = FORBIDDEN, desc = "a cleared slot answered with a value - the slot's own, or a neighbour's" )
 	@Outcome( expect = FORBIDDEN, desc = "any other value: the probe inherited a slot it never owned" )
