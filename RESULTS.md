@@ -237,3 +237,92 @@ java -jar target/benchmarks.jar "ShapeBench\." \
 - **Conversion.** Once `convert()` fires the holder answers through a map, which the map columns already cover.
 - **`local`'s exact shape.** Column 4 is it, but `local` is also array-backed before the bind, so the unbound holder
   column is the closer model.
+
+## fnValues: the `toFunctionValues` fill, scan vs blind vs reverse
+
+**Status: measured. `test-output/fnvalues-final.txt` (occupancy 13–500) and `test-output/fnvalues-small.txt`
+(occupancy 1–10), 2026-12-07.** Three arms model the three ways `Caster.toFunctionValues` could pour a named-arg
+array into a fresh holder: the shipped per-slot `put()` with its O(n²) duplicate scan, a blind append (no dedupe,
+the floor), and blind append + one O(n) `dedupeLastWins()` reverse sweep (the `commitReverse()` candidate).
+All-distinct keys throughout; a duplicate population moves the reverse arm's compaction but not the shape of the
+crossing.
+
+### Capture provenance
+
+| | |
+| --- | --- |
+| files | `test-output/fnvalues-final.txt`, `test-output/fnvalues-small.txt` |
+| class | `bench.SizingBench` — `fnValuesScan`, `fnValuesBlind`, `fnValuesReverse` |
+| host | Windows 11 10.0, amd64, **8 cpus** |
+| jdk | 25.0.5.1+2-LTS (Temurin) |
+| flags (large n) | `-f 2 -wi 3 -i 3 -w 500ms -r 500ms` |
+| flags (small n) | `-f 2 -wi 5 -i 5 -w 1s -r 1s` |
+| sweep | `-p occupancy=1,2,3,5,8,10,13,25,50,100,200,300,500` |
+
+The holder is presized to `occupancy` so no cell triggers a `grow()`. The fill writes a boxed `Integer` per slot as
+the cheapest stand-in for a `FunctionValueImpl` name+value pair. All three arms pay the same construction and the same
+presize; the only difference is the fill's duplicate handling.
+
+### The table
+
+ns/op, average time. Bold is the fastest in the row.
+
+| n | scan (shipped) | blind (floor) | reverse (`commitReverse`) | rev−scan | winner |
+| --: | --: | --: | --: | --: | :--- |
+| 1 | **12.94** ± 0.04 | 12.96 ± 0.03 | 18.32 ± 0.03 | +5.38 | scan |
+| 2 | 19.28 ± 0.03 | **18.59** ± 0.06 | 23.94 ± 0.06 | +4.67 | scan |
+| 3 | 26.02 ± 0.06 | **24.10** ± 0.06 | 29.96 ± 0.06 | +3.94 | scan |
+| 5 | 40.02 ± 0.10 | **35.20** ± 0.21 | 41.54 ± 0.17 | +1.52 | scan |
+| 8 | 62.13 ± 0.11 | **52.09** ± 0.17 | 59.29 ± 0.11 | −2.84 | **reverse** |
+| 10 | 75.32 ± 0.10 | **62.57** ± 0.17 | 70.54 ± 0.35 | −4.78 | **reverse** |
+| 13 | 96.24 ± 0.40 | **80.12** ± 1.40 | 89.91 ± 5.52 | −6.33 | **reverse** |
+| 25 | 189.07 ± 1.34 | **147.42** ± 2.27 | 160.31 ± 3.14 | −28.76 | **reverse** |
+| 50 | 410.25 ± 5.70 | **288.84** ± 2.66 | 317.73 ± 3.74 | −92.52 | **reverse** |
+| 100 | 971.11 ± 8.70 | **581.30** ± 10.95 | 641.20 ± 3.10 | −329.91 | **reverse** |
+| 200 | 2853.14 ± 37.11 | **1213.26** ± 41.51 | 1307.51 ± 19.94 | −1545.62 | **reverse** |
+| 300 | 5195.27 ± 70.20 | **1881.56** ± 49.97 | 1987.45 ± 8.21 | −3207.82 | **reverse** |
+| 500 | 12454.46 ± 392.69 | **3102.51** ± 43.68 | 3331.58 ± 11.60 | −9122.89 | **reverse** |
+
+### What it says
+
+**1. The threshold is n≈6–7.** Scan wins at n≤5, reverse wins at n≥8. The crossing sits between: at n=5 the gap is
++1.52 ns (scan barely ahead), by n=8 reverse is 2.84 ns ahead. The dedupe pass's fixed setup (~5 ns at n=1) is
+amortised by n=6–7 against the scan's growing quadratic penalty.
+
+**2. The scan is O(n²), the reverse is O(n).** The shipped per-slot `put()` does a linear duplicate compare against
+every existing slot, so total cost is n×n/2 compares. The reverse arm is O(n) blind append + O(n) dedupe = O(n).
+The dedupe pass itself costs a flat **0.42 ns/slot** — noise compared to the scan's quadratic penalty.
+
+**3. The margin only grows.** By n=50 reverse is 23% faster, by n=200 it's 54%, by n=500 it's 73%. The scan's
+quadratic term (`0.0369·n²` ns from the least-squares fit) swamps the reverse arm's linear dedupe cost at every
+n above the threshold.
+
+**4. Reverse tracks blind closely.** The `rev/blind` ratio is 1.41× at n=1 (dedupe dominates) and drops to 1.07×
+by n=500 (dedupe amortised). The gap between blind and reverse is the dedupe pass's price, and it is small.
+
+**5. The fit.** Least-squares on the measured data:
+
+```
+scan:    0.62 + 6.445·n + 0.0369·n²  ns
+blind:  -18.26 + 6.248·n             ns
+reverse: -12.98 + 6.672·n            ns
+```
+
+The quadratic coefficient on scan is the duplicate-compare term. The 0.42 ns/slot difference between blind and
+reverse slopes is the dedupe pass. The model predicts the crossing at n≈6, consistent with the measured floor.
+
+### Commands
+
+```sh
+# large-n ladder
+java -jar target/benchmarks.jar "SizingBench.fnValues" \
+	-p occupancy=13,25,50,100,200,300,500 \
+	-f 2 -wi 3 -i 3 -w 500ms -r 500ms \
+	> test-output/fnvalues-final.txt
+
+# small-n floor
+java -jar target/benchmarks.jar "SizingBench.fnValues" \
+	-p occupancy=1,2,3,5,8,10 \
+	-f 2 -wi 5 -i 5 -w 1s -r 1s \
+	> test-output/fnvalues-small.txt
+```

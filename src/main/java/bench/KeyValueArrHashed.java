@@ -1513,8 +1513,47 @@ public final class KeyValueArrHashed {
 	}
 	// SPIKE ONLY
 
-	long[] templateHashes() {
+long[] templateHashes() {
 		return h.hashes.clone();
+	}
+
+	/**
+	 * SPIKE ONLY - the commitReverse() candidate: fill blind, then keep the last occurrence of each key and
+	 * drop the earlier ones, in place with the holder's compaction discipline (shift live pairs left, shrink
+	 * count). The reverse scan is O(n) compares with no early exit, the same shape the putHolder duplicate
+	 * scan pays per slot today - the question the cells ask is only which side of the break-even it lands on.
+	 *
+	 * @return the number of entries dropped
+	 */
+	int dedupeLastWins() {
+		Holder x = h;
+		int n = x.count;
+		long[] hs = x.hashes;
+		Object[] d = x.data;
+		int w = n;
+		for ( int i = n - 1; i >= 0; i-- ) {
+			boolean dup = false;
+			for ( int j = i + 1; j < w; j++ ) {
+				if ( hs[j] == hs[i] && d[j * 2].equals( d[i * 2] ) ) {
+					dup = true;
+					break;
+				}
+			}
+			if ( dup ) continue;
+			w--;
+			if ( w != i ) {
+				hs[ w ] = hs[ i ];
+				d[ w * 2 ] = d[ i * 2 ];
+				d[ w * 2 + 1 ] = d[ i * 2 + 1 ];
+			}
+		}
+		for ( int i = w; i < n; i++ ) {
+			hs[ i ] = 0L;
+			d[ i * 2 ] = null;
+			d[ i * 2 + 1 ] = null;
+		}
+		x.count = w;
+		return n - w;
 	}
 
 }

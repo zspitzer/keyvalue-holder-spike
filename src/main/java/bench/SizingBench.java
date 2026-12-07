@@ -40,6 +40,7 @@ public class SizingBench {
 	// The default sweep is the SCOPE range. The n series wants 100..1000, and those belong to `ci/n-series.sh`,
 	// which passes them with -p. Putting them here made a bare `run.bat scan SizingBench` 8x longer for cells that
 	// never needed those sizes - JMH accepts -p values outside this list, so the default stays short.
+	// fnValues* (the commitReverse threshold) wants 13..500 and passes its own -p.
 	@Param( { "0", "1", "3", "8", "13", "15", "50" } )
 	int occupancy;
 
@@ -52,9 +53,11 @@ public class SizingBench {
 	Object[] templateData;
 	long[] templateHashes;
 	/** Built once per trial: the two get cells measure lookups only, never construction. */
+	/** Built once per trial: the two get cells measure lookups only, never construction. */
 	KeyValueArrHashed tpl;
 	LinkedHashMap<Key, Object> linkedTemplate;
-
+	/** The fnValues* cells: the FunctionValueImpl name+value pair the fill writes, one per key. */
+	Object[] fnValues;
 	/**
 	 * Per-thread scratch, so a mutated holder is never shared across fork threads.
 	 * <p>
@@ -136,6 +139,10 @@ public class SizingBench {
 		tpl = fromTpl;
 		linkedTemplate = new LinkedHashMap<Key, Object>( Math.max( occupancy, 1 ) );
 		for ( int i = 0; i < occupancy; i++ ) linkedTemplate.put( sameKeys[ i ], null );
+		// the fnValues* cells write a name+value pair per slot; a boxed Integer is the cheapest stand-in for a
+		// FunctionValueImpl and costs both arms identically
+		fnValues = new Object[ lookups ];
+		for ( int i = 0; i < lookups; i++ ) fnValues[ i ] = i + 1;
 	}
 
 	private KeyValueArrHashed newHolder( int capacity ) {
@@ -597,46 +604,54 @@ public class SizingBench {
 	// set bits, so slot 0 short-circuits on the first candidate and understates the scan. n/2 is the average case.
 	//
 	// Unpublished on purpose. A published holder pays the seqlock and its speculating fence per attempt, which is the
-	// read-side cost publication buys - a different question from what a scan costs.
+	// ---- the commitReverse() threshold: where does a blind fill + dedupe pass beat the per-slot scan? ----
 	//
-	// Read as: `getHitAtN` is the lookup, `putHitAtN` is the duplicate scan (it hits, so no growth and no append).
-	// The curve is expected flat to n=64 (one block, one vector register) and to break past it, where matchMask still
-	// builds an n-long mask but the tail walk at i >= 64 is scalar and touches lines nobody needs.
+	// The toFunctionValues question. A fresh struct per op (never pooled - toFunctionValues builds one per call),
+	// presized to n so no cell grows. Three arms:
+	//   fnValuesScan    - what ships today: per-slot put(), O(n^2) compares, duplicates merged at insert
+	//   fnValuesBlind   - blind append only: O(n), no dedupe; correct only when keys are distinct
+	//   fnValuesReverse - blind append + one O(n) dedupeLastWins pass: the commitReverse() candidate
+	// The break-even n is where fnValuesReverse crosses fnValuesScan - below it the scan wins, because the
+	// dedupe pass never early-exits and pays for duplicates nobody has. fnValuesBlind is the floor the
+	// reverse arm is chasing: the gap between blind and reverse is the dedupe pass's price.
+	// All-distinct keys throughout; a duplicate population would move the reverse arm's compaction but not
+	// the shape of the crossing.
 
-	/** One ordinary {@code get} of the middle key on a holder holding {@code occupancy} entries. */
+	/** The shape toFunctionValues() builds today: fresh presized holder, per-slot put with the duplicate scan. */
 	@Benchmark
-	public Object getHitAtN( Scratch s, Blackhole bh ) {
-		return s.filled.get( sameKeys[ occupancy / 2 ] );
+	public void fnValuesScan( Blackhole bh ) {
+		Key[] keys = sameKeys;
+		Object[] fv = fnValues;
+		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
+		for ( int i = 0; i < occupancy; i++ ) a.put( keys[ i ], fv[ i ] );
+		bh.consume( a );
 	}
 
-	/**
-	 * One ordinary {@code put} of a key already present: the duplicate scan at {@code occupancy}, then an overwrite.
-	 * Hits, so there is no growth and no append - the delta against {@link #getHitAtN} is the write path's extra work.
-	 */
+	/** Blind append only: the floor. No dedupe, so duplicates would survive - the distinctness-proof arm. */
 	@Benchmark
-	public void putHitAtN( Scratch s, Blackhole bh ) {
-		s.filled.put( sameKeys[ occupancy / 2 ], 1 );
-		bh.consume( s.filled );
+	public void fnValuesBlind( Blackhole bh ) {
+		Key[] keys = sameKeys;
+		Object[] fv = fnValues;
+		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
+		for ( int i = 0; i < occupancy; i++ ) a.putBlind( keys[ i ], fv[ i ] );
+		bh.consume( a );
 	}
 
-	/**
-	 * The same read on a PUBLISHED holder: the seqlock, and the epoch re-check that serialises the scan into two halves.
-	 * The delta against {@link #getHitAtN} is what publication costs a reader - the read-side price phase 6's write
-	 * win is bought with.
-	 */
+	/** Blind append + reverse dedupe: the commitReverse() shape. Same fill as blind, one extra pass. */
 	@Benchmark
-	public Object getHitAtNBound( Scratch s, Blackhole bh ) {
-		return s.filledBound.get( sameKeys[ occupancy / 2 ] );
+	public void fnValuesReverse( Blackhole bh ) {
+		Key[] keys = sameKeys;
+		Object[] fv = fnValues;
+		KeyValueArrHashed a = new KeyValueArrHashed( occupancy );
+		for ( int i = 0; i < occupancy; i++ ) a.putBlind( keys[ i ], fv[ i ] );
+		a.dedupeLastWins();
+		bh.consume( a );
 	}
 
-	/**
-	 * The same hit on a published holder: lock, scan, odd epoch, store, even epoch. Everything the unpublished cell
-	 * does not pay, and the reason a bound scope's write cost moves once publication has happened.
-	 */
-	@Benchmark
-	public void putHitAtNBound( Scratch s, Blackhole bh ) {
-		s.filledBound.put( sameKeys[ occupancy / 2 ], 1 );
-		bh.consume( s.filledBound );
-	}
+	// The fnValues array stands in for the FunctionValueImpl name+value pair the caller's args[] already holds.
+	// The shipped fill routes through setEL on a TYPE_KV_LINKED struct, which lands on the same putHolder scan -
+	// one compare per slot, no hashing (KeyImpl caches h64). All three arms pay the same construction and the
+	// same presize; the only difference is the fill's duplicate handling, so the crossing is the dedupe pass's
+	// cost against the scan's.
 
 }
