@@ -1,70 +1,69 @@
-# The shape matrix — one op, every storage shape, at every size that matters
+# KeyValueArrHashed — the op guide
 
-**Status: measured. `test-output/matrix-study/shape-matrix.txt`, 2026-11-29, 120 cells, 17 min.** The cell design and the
-reasoning behind each column are in [SHAPE-MATRIX.md](SHAPE-MATRIX.md); this file is the capture, the four tables, and what
-they decide.
+What the holder is, what each op costs, and what a porter has to keep in sync. One section per op; every section names the bench that measures it. Approach history lives in [CHANGELOG.md](CHANGELOG.md) and the specs — this file is current numbers and the constraints they imply.
 
-## Capture provenance
+**The shape.** `hashes` — a `long[]` of cached 64-bit key hashes, `0L` meaning dead or empty; `data` — an `Object[]` of stride-2 pairs, key then value; `count` — live slots. No buckets, no nodes, no wrapper: a scan of a contiguous array. `TYPE_KV` is unordered; `TYPE_KV_LINKED` (`arguments`) iterates in declaration order because `ArgumentImpl.getE(int)` indexes positionally — that is what the delete lane's shift buys. `bind()` is a **publication** event, not an access trigger: unbound means never escaped (the drain's `values`, a pooled `newArgs` before recycle), synced means escaped, with readers outside the lock. The sidecar is a hash→slot index, built once `count` crosses `INDEX_THRESHOLD` (32), dropped by any op that shifts slots. The one shift body is `compactShifted( Holder, int, boolean )` — see the footgun under **remove**.
 
-| | |
+## How to read this guide
+
+- Every section opens with a **measured by** block: bench file, methods, what each arm answers. Run the bench before trusting a number you did not measure yourself.
+- Every table carries a provenance line: capture, host, JDK, flags, sweep. One line, no narrative.
+- **CI numbers are ratios, always.** A GitHub runner moves 10–20% between runs — bigger than most of the gaps this repo resolves. Two cells from the SAME capture cancel the host's systematic error, which is why `ci/matrix.awk` runs with `ratios=1` in the compare job. A desktop capture needs no ratios — its absolutes are the point.
+- Oracles before numbers: `bench.Verify` (38 state checks) and `bench.DedupeProbe` (11 key shapes against a `LinkedHashMap` reference, filled through `putBlind`). Both run by hand: `java -cp target/benchmarks.jar bench.Verify`.
+- Two methodology limits, learned the hard way: a one-op cell cannot resolve sub-ns work — the fixed per-op cost dominates, which is why the `*Only` cells are retired — and `@Setup( Level.Invocation )` refills land as a constant level shift, not variance, so within-pair deltas are the readable quantity.
+- `MapArr.get` is **two probes** (`containsKey` then `get`, because `null` means present-with-null). The `MapArr`-backed cells — `ReadBench`, `IteratorBench`, `DeleteBench`, `FootprintBench` — read ~2× inflated on lookups against a real `Map.get`; `ShapeBench` carries single-probe arms instead. `MapArr` was not changed: the null contract is load-bearing for those benches.
+
+| your question | section |
 | --- | --- |
-| file | `test-output/matrix-study/shape-matrix.txt` |
-| class | `bench.ShapeBench` — 24 benchmarks × 5 sizes = 120 cells |
-| host | Windows 11 10.0, amd64, **8 cpus** |
-| jdk | 25.0.5.1+2-LTS (Temurin) |
-| vector | 512-bit AVX-512 class, `UseAVX=3`, `MaxVectorSize=64`, `UseSuperWord=true` |
-| flags | `-f 2 -wi 3 -i 5 -w 500ms -r 500ms` |
-| sweep | `-p size=5,8,13,30,50` |
-| gate | `verify.bat` **20/20 PASS** immediately before the run |
-| growth | none — every target is presized past `size`, so no cell triggers a `grow()`. `grow()` is priced separately by `growth.txt`. **The append cells did not hold this** — see [the invalidated table](#put-append-key-absent--invalidated-see-below) |
+| what does a write cost? | [put](#put) |
+| what does a read cost? | [get](#get) |
+| what does a template copy cost? | [copy](#copy) |
+| what does a delete cost? | [remove](#remove) |
+| what does a walk cost? | [enumeration](#enumeration) |
+| what does a fill cost? | [populate](#populate) |
+| what does a whole call shape cost? | dino / JFR — not this file |
 
-Both arms of every comparison were built in the same `@Setup`, read through the same accessor shape (one operation, one key
-per invocation, `cursor++` on a `@State( Scope.Thread )` field), so no cell pays a harness constant its opposite does not.
+**Three traps this guide sets:**
 
-**One table has been invalidated since this capture** — the PUT, append table measured overwrites after the first `size`
-operations and is marked in place. The other three tables stand. See [Why the append table is gone](#put-append-key-absent--invalidated-see-below).
+1. **A table where the holder loses looks the same as one where it wins.** Read the op before the number.
+2. **A single-op benchmark is not a workload.** Every cell here is one operation on a freshly built structure. The production regression behind the remove lane was **10.7% of a recording** and invisible in this file, because the remove lane only hurts when a call shape does it in a loop.
+3. **An invalidated cell stays marked, or goes.** The matrix's append cell measured overwrites; it is gone from the tables and its story lives under [put](#append--where-it-is-measured), because a grep for "put, append" should not find a trap first.
 
-## What the cells are
+## Monitors and publication
 
-| table | op | key | target | maps a scope can bind into |
-| --- | --- | --- | --- | --- |
-| **get, hit** | `get( key )` | present | n pairs | — |
-| **get, miss** | `get( key )` | absent | n pairs | — |
-| **put, overwrite** | `put( key, v )` | present | n pairs, never grows | — |
-| ~~put, append~~ | ~~`put( key, v )`~~ | ~~absent, from a preallocated pool~~ | ~~n pairs, never grows~~ | **invalidated — measured overwrites** |
+Cross-cutting, because both get and put need them: what a wrapper costs and what `bind()` costs, measured as `bound − unbound` on the shape matrix.
 
-Six columns: **holder bound**, **holder unbound**, bare `HashMap`, `HashMap` + `Collections.synchronizedMap`, bare
-`LinkedHashMap`, `LinkedHashMap` + `synchronizedMap`. `local` is the fourth column (`TYPE_REGULAR`), `arguments` is the
-sixth (`ArgumentImpl` → `TYPE_KV_LINKED` → `sync()`).
+*Provenance: `test-output/matrix-study/shape-matrix.txt` — ShapeBench, Windows 11, amd64, 8 cpus, JDK 25.0.5.1+2-LTS Temurin, `-f 2 -wi 3 -i 5 -w 500ms -r 500ms`, `size=5,8,13,30,50`, verify 20/20, 2026-11-29. Run: `./verify.bat` then `java -jar target/benchmarks.jar "ShapeBench\." -p size=5,8,13,30,50 -f 2 -wi 3 -i 5 -w 500ms -r 500ms`.*
 
-**The map arms single-probe.** `Map.get` returns `null` for absent; a `SHARED_NULL` sentinel distinguishes present-null, so
-each lookup is one probe. That matters — see [the correction](#the-correction-this-capture-forces) below.
+Every wrapped cell, every op, every n: **16.0–18.0 ns.** The table size never enters it. Subtracting the bare map from its wrapped twin gives the monitor with no other term in it:
 
-## The four tables
+| op | bare `HashMap` | `HashMap` + sync | **monitor** |
+| --- | --: | --: | --: |
+| get, hit | 4.06 | 16.52 | **12.5** |
+| get, miss | 2.65 | 16.07 | **13.4** |
+| put, overwrite | 8.63 | 17.29 | **8.7** |
+| put, append | 8.47 | 17.34 | **8.9** |
 
-ns/op, average time, `±` is the reported error. Bold is the fastest in the row.
+**A read through `Collections.synchronizedMap` costs ~13 ns of monitor. A write costs ~9 ns.** That is the number the "populate before publish" rule and the `makeSynchronized()` question have both been arguing with.
 
-### GET, hit
+`bound − unbound` on the holder, the cleanest number in the capture:
 
-| n | holder bound | holder unbound | `HashMap` | HM sync | `LinkedHashMap` | LHM sync |
-| --: | --: | --: | --: | --: | --: | --: |
-| 5 | 9.42 ± 0.53 | 7.88 ± 0.19 | **4.06 ± 0.41** | 16.52 ± 0.83 | 4.39 ± 0.71 | 16.26 ± 0.52 |
-| 8 | 8.66 ± 0.58 | 6.79 ± 0.13 | **3.92 ± 0.23** | 16.06 ± 0.29 | 4.22 ± 0.17 | 16.24 ± 0.42 |
-| 13 | 9.55 ± 0.60 | 7.50 ± 0.35 | **5.10 ± 0.30** | 16.21 ± 0.60 | 5.16 ± 0.24 | 16.56 ± 1.20 |
-| 30 | 12.42 ± 0.48 | 10.66 ± 0.82 | **4.56 ± 0.10** | 16.56 ± 1.19 | 5.21 ± 0.39 | 16.52 ± 1.16 |
-| 50 | 16.83 ± 0.74 | 14.82 ± 0.47 | **4.10 ± 0.26** | 16.52 ± 1.17 | 4.54 ± 0.25 | 16.12 ± 0.30 |
+| n | get hit | get miss | put overwrite |
+| --: | --: | --: | --: |
+| 5 | 1.54 | 1.05 | **16.53** |
+| 13 | 2.05 | 1.10 | **17.24** |
+| 30 | 1.76 | 1.24 | **17.46** |
+| 50 | 2.01 | 1.19 | **14.63** |
 
-### GET, miss
+**Readers pay 1–2 ns for publication; writers pay 14–17 ns.** The `lock()` + odd/even epoch is what a write costs once the scope escapes, flat in n because it is not scanning — a CAS, two epoch stores and the fences between them. The 16 is a coincidence of size with the 13 a monitor costs, not the same mechanism: the holder takes no monitor anywhere.
 
-| n | holder bound | holder unbound | `HashMap` | HM sync | `LinkedHashMap` | LHM sync |
-| --: | --: | --: | --: | --: | --: | --: |
-| 5 | 5.76 ± 0.08 | 4.71 ± 0.24 | **2.65 ± 0.12** | 16.07 ± 0.55 | 2.72 ± 0.11 | 16.69 ± 1.26 |
-| 8 | 6.58 ± 0.41 | 5.46 ± 0.18 | **2.60 ± 0.16** | 16.85 ± 1.07 | 2.67 ± 0.21 | 16.05 ± 0.08 |
-| 13 | 7.28 ± 0.84 | 6.18 ± 0.46 | 3.30 ± 0.27 | 16.08 ± 0.11 | **2.50 ± 0.05** | 16.70 ± 1.14 |
-| 30 | 10.41 ± 0.28 | 9.17 ± 0.62 | 2.86 ± 0.16 | 16.62 ± 1.08 | **2.53 ± 0.15** | 16.27 ± 0.62 |
-| 50 | 15.19 ± 0.51 | 14.00 ± 0.71 | 2.42 ± 0.16 | 16.07 ± 0.30 | **2.56 ± 0.17** | 17.16 ± 1.28 |
+## put
+
+**Measured by** `ShapeBench.putOverwrite*` (the matrix) · `ReadBench.put*` (+`*Contended`, the 16-thread lazy-lock inflation case) · `ScanBench.put*` (the n series against the three maps a scope binds into) · `SizingBench.putScan` / `putBlind` / `putBlindToggled` / `putBlindOnPooled` (construction) · `SizingBench.putHitAtN` / `putHitAtNBound` (the setBind cliff, sizes 0–1000) · `BindBench.bindFlag` vs `bindConvertAndWrap` (what bind buys, in isolation).
 
 ### PUT, overwrite (key present)
+
+*Provenance: shape-matrix capture as above. ns/op, average time, `±` is the reported error. Bold is the fastest in the row.*
 
 | n | holder bound | holder unbound | `HashMap` | HM sync | `LinkedHashMap` | LHM sync |
 | --: | --: | --: | --: | --: | --: | --: |
@@ -74,217 +73,179 @@ ns/op, average time, `±` is the reported error. Bold is the fastest in the row.
 | 30 | 25.42 ± 3.12 | **7.96 ± 0.68** | 10.31 ± 0.44 | 17.45 ± 0.41 | 9.71 ± 0.91 | 18.04 ± 1.43 |
 | 50 | 25.28 ± 1.05 | **10.65 ± 0.67** | 9.34 ± 0.41 | 17.83 ± 1.10 | 9.60 ± 0.42 | 17.50 ± 1.12 |
 
-### PUT, append (key absent) — **INVALIDATED, see below**
+**The unbound holder is the fastest write path in the matrix.** 5.38 ns at n=5 against 8.63 for a bare `HashMap` — 1.6× faster — and ahead of bare `HashMap` through n=30. No hash, no bucket, no wrapper: a scan of a contiguous array, and at scope sizes the scan is cheaper than the hash. `arguments` is 0–4 keys dominant, ~5.5 average, so production sits at the left edge of these tables, where the margin is largest.
 
-Every number in this table measured an **overwrite**, not an append, for all but the first few operations of each trial.
-`absentKey()` was `absent[ ( cursor++ & 0x7fffffff ) % size ]` against a target that never removes, so after `size`
-invocations every key named was already present and `put` took the in-place overwrite path. The table is a second
-`putOverwrite` table with a different key-selection rule. **Do not quote it, do not compare against it.**
+Worst cell in the whole capture is `putOverwriteHolderBound` at n=30, ±3.12 on 25.42 (12%); everything else is under 9%, holder columns mostly 1–6%.
 
-The cell has since been removed from `ShapeBench` rather than fixed, because it cannot be fixed: a steady-state append at a
-fixed `n` needs a key that has never been inserted, and a target that never grows past `size`. Those two requirements
-contradict each other for more than `size` operations, so every repair either wraps the key pool (same bug, longer fuse) or
-goes through `remove` (prices put-plus-remove, not append).
+### The setBind cliff
 
-**Append is measured elsewhere**, with clean numbers:
+`putHitAtNBound` vs `putHitAtN` — one ordinary put against a holder that already holds n: **22.36 vs 3.50 ns at n=0**. A bound put pays `lock()` + the odd/even epoch; an unbound put is a scan and two stores. The split is flat in n because neither side scans at n=0 — it is the publication cost of [monitors and publication](#monitors-and-publication), per write.
+
+### Append — where it is measured
+
+The matrix once carried a PUT-append cell. It measured **overwrites**: `absentKey()` cycled the key pool against a target that never removes, so after `size` invocations every key named was already present. It cannot be fixed, only removed: a steady-state append at a fixed `n` needs a key that has never been inserted **and** a target that never grows past `size` — those contradict for more than `size` operations. Every repair either wraps the key pool (same bug, longer fuse) or goes through `remove` (prices put-plus-remove, not append).
+
+Append is measured instead, each mechanism isolated once:
 
 | what | where | shape |
 | --- | --- | --- |
 | unpublished append, no scan | `SizingBench.putBlind` vs `putScan` | construction, `count == 0` invariant. Twice reproduced: −11.1% (n=13), −40.2% (n=50) on the shipped presize |
 | append that triggers a resize | `growth.txt` | `grow()` priced separately |
-| the absent-key scan itself | this file's **GET, miss** table | a miss walks the whole holder; that is the scan an append pays |
-| the published write cost | this file's **PUT, overwrite** table | `putOverwriteHolderBound` — `lock()` plus the odd/even epoch, with no compaction noise |
+| the absent-key scan itself | [get](#get-hit--get-miss) | a miss walks the whole holder; that is the scan an append pays |
+| the published write cost | [put, overwrite](#put-overwrite-key-present) | `putOverwriteHolderBound` — `lock()` plus the epoch, no compaction noise |
 
-Production never performs a published scanning append at steady state: construction appends are unpublished, and published
-writes are overwhelmingly overwrites. Each mechanism above is isolated once, so nothing is lost by dropping the cell.
+Production never performs a published scanning append at steady state: construction appends are unpublished, and published writes are overwhelmingly overwrites.
 
-## What it says
+### The construction gate
 
-### 1. The monitor is flat, and it is now measured rather than asserted
+*Provenance: `test-output/phase6.txt` — `-p occupancy=0,1,4,13,50 -f 2 -wi 3 -i 3`, JDK 25.0.5, 2026-11-28. Every cell builds the holder and runs an n-iteration fill **inside** the op — end-to-end, not per-put, so directional only.*
 
-Every wrapped cell, every op, every n: **16.0–18.0 ns.** The table size never enters it. Subtracting the bare map from its
-wrapped twin gives the monitor with no other term in it:
+| occ | `putScan` | `putBlind` | Δ blind | `templateCopy` | Δ template | `templateCopyLinked` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 11.5 | 11.4 | 0 | 17.5 | +6.0 | 5.4 |
+| 1 | 18.9 | 18.5 | −0.4 | 40.7 | +21.8 | 29.8 |
+| 4 | 44.7 | 42.7 | −2.0 | 47.0 | +2.3 | 89.9 |
+| 13 | 127.2 | 109.1 | −18.1 (−14%) | 77.1 | −39% | 265.1 |
+| 50 | 642.1 | 400.9 | −241 (−38%) | 184.1 | −71% | 1013.2 |
 
-| op | bare `HashMap` | `HashMap` + sync | **monitor** |
-| --- | --: | --: | --: |
-| get, hit | 4.06 | 16.52 | **12.5** |
-| get, miss | 2.65 | 16.07 | **13.4** |
-| put, overwrite | 8.63 | 17.29 | **8.7** |
-| put, append | 8.47 | 17.34 | **8.9** |
+`putBlind` is the fill's floor and it widens with n: −14% at 13, −38% at 50. `putBlindOnPooled` at n=0/1 (6.3 / 13.7) beats `putBlind` (11.4 / 18.5) — `reset()` beating `new`, the pool win on its own.
 
-**A read through `Collections.synchronizedMap` costs ~13 ns of monitor. A write costs ~9 ns.** That is the number the
-"populate before publish" rule and the `makeSynchronized()` question have both been arguing with, and it now has a bracket
-at five sizes and two map types.
+### The toggle
 
-### 2. The unbound holder is the fastest write path in the matrix
+`putBlindToggled` vs no toggle, measured cleanly three times: **+0.18, +0.65, +0.06 ns/put** (`toggle-rebuilt.txt`, `round2-grid.txt`; n=50: 425.9 ± 7.5 vs 423.1 ± 15.0). The toggle is **below ~0.7 ns/put and has never reproduced as a consistent figure** — within noise of free, not 7.8% of the fill. Below n≈13 it measures as zero on every run because the branch is not what those fills spend time on.
 
-`putOverwriteHolderBare` is **5.38 ns at n=5 against 8.63 for a bare `HashMap`** — 1.6× faster, and 3.2× faster than the
-`HashMap` a `local` scope binds into today. It stays ahead of bare `HashMap` through n=30 on the overwrite table.
+## get
 
-> **The append half of this claim is withdrawn.** It rested on the invalidated append table, which measured overwrites for
-> all but the first few operations of each trial. The overwrite comparison above is unaffected - that table writes keys that
-> are genuinely present. What the append table was being used to show (the holder pulling ahead of bare `HashMap`) must be
-> taken from `SizingBench.putBlind`, which measures the unpublished append directly.
+**Measured by** `ShapeBench.getHit*` / `getMiss*` (the matrix, single-probe arms) · `ReadBench.get*` / `getAt*` / `mixed*` / `readHeavy*` (+`*Contended`) · `ReadShapeBench.getHitMask` / `getHitScan` (mask vs scan) · `ScanBench.scanHit*` / `scanMiss*` (the n series against the three maps, incl. `*Unbound` and the arm cells) · `DeleteReadBench.readOnly*` / `missThenRead*` (the sidecar's read path).
 
-That is the whole construction story in one column: **no hash, no bucket, no wrapper — a scan of a contiguous array, and at
-scope sizes the scan is cheaper than the hash.** `arguments` is 0–4 keys dominant, ~5.5 average, so the production shape
-sits at the left edge of these tables, where the margin is largest.
+### GET, hit / GET, miss
 
-### 3. Reading is the holder's weakest op, and it never wins
+*Provenance: shape-matrix capture as above.*
 
-Bare `HashMap` reads at **4.1–5.1 ns regardless of n** — a hash and a bucket probe do not care how many entries there are.
-The holder goes 7.88 → 14.82 (unbound) and 9.42 → 16.83 (bound). **It is 1.9× to 3.6× slower than an unwrapped map at
-every size measured.**
+| n | holder bound | holder unbound | `HashMap` | HM sync | `LinkedHashMap` | LHM sync |
+| --: | --: | --: | --: | --: | --: | --: |
+| 5 | 9.42 ± 0.53 | 7.88 ± 0.19 | **4.06 ± 0.41** | 16.52 ± 0.83 | 4.39 ± 0.71 | 16.26 ± 0.52 |
+| 8 | 8.66 ± 0.58 | 6.79 ± 0.13 | **3.92 ± 0.23** | 16.06 ± 0.29 | 4.22 ± 0.17 | 16.24 ± 0.42 |
+| 13 | 9.55 ± 0.60 | 7.50 ± 0.35 | **5.10 ± 0.30** | 16.21 ± 0.60 | 5.16 ± 0.24 | 16.56 ± 1.20 |
+| 30 | 12.42 ± 0.48 | 10.66 ± 0.82 | **4.56 ± 0.10** | 16.56 ± 1.19 | 5.21 ± 0.39 | 16.52 ± 1.16 |
+| 50 | 16.83 ± 0.74 | 14.82 ± 0.47 | **4.10 ± 0.26** | 16.52 ± 1.17 | 4.54 ± 0.25 | 16.12 ± 0.30 |
 
-Against the wrapped shapes a scope actually uses, the unbound holder is **2.1× faster at n=5** (7.88 vs 16.52) and a
-**wash at n=50** (14.82 vs 16.52). So the holder's read advantage is entirely "two monitors saved", and it evaporates by
-n≈50 as the scan catches up.
+| n | holder bound | holder unbound | `HashMap` | HM sync | `LinkedHashMap` | LHM sync |
+| --: | --: | --: | --: | --: | --: | --: |
+| 5 | 5.76 ± 0.08 | 4.71 ± 0.24 | **2.65 ± 0.12** | 16.07 ± 0.55 | 2.72 ± 0.11 | 16.69 ± 1.26 |
+| 8 | 6.58 ± 0.41 | 5.46 ± 0.18 | **2.60 ± 0.16** | 16.85 ± 1.07 | 2.67 ± 0.21 | 16.05 ± 0.08 |
+| 13 | 7.28 ± 0.84 | 6.18 ± 0.46 | 3.30 ± 0.27 | 16.08 ± 0.11 | **2.50 ± 0.05** | 16.70 ± 1.14 |
+| 30 | 10.41 ± 0.28 | 9.17 ± 0.62 | 2.86 ± 0.16 | 16.62 ± 1.08 | **2.53 ± 0.15** | 16.27 ± 0.62 |
+| 50 | 15.19 ± 0.51 | 14.00 ± 0.71 | 2.42 ± 0.16 | 16.07 ± 0.30 | **2.56 ± 0.17** | 17.16 ± 1.28 |
 
-### 4. Publication costs ~1.5–2 ns per read and ~16 ns per write
+**Reading is the holder's weakest op, and it never wins.** Bare `HashMap` reads at 4.1–5.1 ns regardless of n — a hash and a bucket probe do not care how many entries there are. The holder goes 7.88 → 14.82 (unbound) and 9.42 → 16.83 (bound): **1.9× to 3.6× slower than an unwrapped map at every size measured.** Against the wrapped shapes a scope actually uses, the unbound holder is 2.1× faster at n=5 and a **wash at n=50** — the read advantage is entirely "two monitors saved", and it evaporates by n≈50 as the scan catches up. Against the sync maps the crossover is n≈50 (the old "wins to n≈256" read came from the `MapArr`-inflated baseline — see [how to read](#how-to-read-this-guide)).
 
-`bound − unbound`, and it is the cleanest number in the capture:
+**Hit and miss are the same operation above ~50 keys.** The maps save ~40% on a miss at every n — the found path is what a miss skips. The holder saves only 6% by n=50, because `matchMask` builds the whole n-long mask whether the key is present or not. A holder read has no miss fast-path: it scans the same array, it just finds no set bits at the end. That is why `structKeyExists` on a wide scope is not cheaper than its `get`.
 
-| n | get hit | get miss | put overwrite |
+### The sidecar — the INDEX_THRESHOLD read
+
+*Provenance: CI round 62, 2026-12-05, JDK 25, arm64 + x86 legs (two different x86 runners, Xeon 6975P-C and EPYC 9V74, different vector flags — hence ratios and shape, not absolutes). `bind()` never called, so `getArm()` takes its unbound branch: no EPOCH load, no acquireFence. Sweep 5,13,50,100 · `-f 3 -wi 3 × 500ms -i 8 × 500ms` · `-prof gc`.*
+
+The arm is flat in n and the scan is not. arm64 / x86:
+
+**scanHit**
+
+| n | phase2Unbound | armLiveUnbound | armFloorUnbound |
 | --: | --: | --: | --: |
-| 5 | 1.54 | 1.05 | **16.53** |
-| 13 | 2.05 | 1.10 | **17.24** |
-| 30 | 1.76 | 1.24 | **17.46** |
-| 50 | 2.01 | 1.19 | **14.63** |
+| 5 | 5.8 / 6.7 | 6.0 / 7.3 | 6.1 / 7.3 |
+| 13 | 6.9 / 7.8 | 6.2 / 7.2 | 6.2 / 7.2 |
+| 50 | 12.3 / 13.1 | 6.4 / 7.6 | 6.4 / 7.6 |
+| 100 | 17.9 / 19.2 | 6.2 / 7.4 | 6.2 / 7.4 |
 
-**Readers pay 1–2 ns for publication; writers pay 14–17 ns.** The `lock()` + odd/even epoch is what a write costs once the
-scope escapes, and it is flat in n because it is not scanning — it is a CAS, two epoch stores and the fences between them.
-The 16 is a coincidence of size with the 13 a monitor costs, not the same mechanism: the holder takes no monitor anywhere.
+**scanMiss**
 
-### 5. Hit and miss are 1.1–1.6× apart on the holder, and near 2× apart on the maps
+| n | phase2Unbound | armLiveUnbound | armFloorUnbound |
+| --: | --: | --: | --: |
+| 5 | 5.4 / 6.7 | 4.8 / 5.4 | 3.9 / 3.1 |
+| 13 | 8.1 / 9.4 | 5.0 / 5.0 | 5.0 / 5.0 |
+| 50 | 18.0 / 18.6 | 4.9 / 5.2 | 4.9 / 5.2 |
+| 100 | 26.1 / 28.4 | 4.9 / 5.3 | 4.9 / 5.3 |
 
-| | hit | miss | miss/hit |
-| --- | --: | --: | --: |
-| holder unbound n=5 | 7.88 | 4.71 | **0.60** |
-| holder unbound n=50 | 14.82 | 14.00 | **0.94** |
-| bare `HashMap` n=5 | 4.06 | 2.65 | 0.65 |
-| bare `HashMap` n=50 | 4.10 | 2.42 | 0.59 |
+phase2Unbound walks 5.8 → 17.9 (arm64) on a hit; the arms hold 6.0–6.4. On a miss the scan walks 5.4 → 26.1 while the arms sit at 4.8–5.0. **The crossing is between n=5 and n=13 on every cell** — which is what INDEX_THRESHOLD's lower bound has to sit under — and it reads the same on both microarchitectures with different vector flags. `armLive` and `armFloor` are a wash here; the floor's advantage is on the miss at n=5 and nowhere else.
 
-The maps save ~40% on a miss at every n — the found path (return the value) is what a miss skips. **The holder saves only
-6% by n=50**, because `matchMask` builds the whole n-long mask whether the key is present or not. A holder read has no miss
-fast-path: it scans the same array, it just finds no set bits at the end. Above ~50 keys a hit and a miss are the same
-operation, which is why the holder's `structKeyExists` on a wide scope is not cheaper than its `get`.
+### The sidecar invariant
 
-## The correction this capture forces
+The index is built once `count` crosses 32 and survives exactly the ops that do not shift slots. Measured directly against the holder state:
 
-**The `shapes-get.txt` / `shapes-put.txt` map baselines are inflated ~2× on reads.** `MapArr.get` is
-`map.containsKey( key ) ? map.get( key ) : NOT_FOUND` — **two probes per lookup**, because `null` means present-with-null. A
-real `Map.get` is one probe.
+| after… | index present | why |
+| --- | :---: | --- |
+| `attachSidecar` | yes | |
+| a **hit** `remove` | **no** | `compactShifted` shifts every slot the sidecar holds, so the index cannot survive |
+| a **miss** `remove` | **yes** | nothing shifted, so there was nothing to invalidate |
 
-The symptom was visible and missed: `shapes-get` reports `LinkedHashMap`-sync reads at **32.67 ns** at n=13, and this
-capture measures the same shape at **16.21**. The 16 ns difference is exactly one extra monitor + probe per op.
+The `h.map != null` branch keeps an **unconditional** drop: the sidecar indexes `hashes`/`data`, and a map remove never shifts them — the "`compact` shifts every index" justification is the arr path's only. The invariant matters because the rest tail in `UDFImpl.resolveValues` terminates with a guaranteed **miss** on every call — that miss was destroying the index for nothing, and the saving compounds per call.
 
-What this invalidates, in the existing log:
+### A delete costs the read that follows it
 
-| claim | source | status |
-| --- | --- | --- |
-| "the holder wins reads to n≈256 against the sync maps" | `shapes-get` | **wrong** — the sync baseline was 2× inflated. The real crossover is n≈50 |
-| "at n=13 it is a 3.5× win (9.32 vs ~32)" | `shapes-get` | **wrong** — it is 1.7× (7.50 vs 16.21 on the unbound arm) |
-| "the holder ties CHM only at n=13, loses from n=30" | `shapes-get` | the *direction* stands (CHM is ~9 ns flat) but the holder's side was measured against the same inflated baseline, so the gap is narrower than stated |
-| `shapes-put` "23.21 bound vs 16.48 sync at n=13" | `shapes-put` | **direction stands**, numbers within ~7% of this capture's 23.37 / 17.32 |
+*Provenance: `test-output/delete-read-grid.json` — DeleteReadBench, same host/JDK as the delete grid, `-f 3 -wi 3 -i 3`, 2026-12-08. Each invocation rebuilds the holder, re-attaches the index, then reads (`readOnlyArm`) or deletes-then-reads (`deleteThenReadArm`). Both arms read a **bound** holder, so both take `getArm`'s synced branch — the seqlock loop with EPOCH loads, not a bare `s.get()`.*
 
-The holder's own numbers are unaffected — it never went through `MapArr`. Everything in `n-series-quick.txt` and the fill
-cells is also unaffected, for the same reason: the holder was measured directly.
+| size | read only | delete+read | delta | ratio | ± |
+| --: | --: | --: | --: | --: | --: |
+| 5 | 20.7 | 38.4 | +17.7 | 1.85× | 0.5 |
+| 13 | 21.3 | 50.3 | +29.0 | 2.36× | 0.7 |
+| 30 | 21.2 | 56.0 | +34.8 | 2.64× | 0.9 |
+| 50 | 20.1 | 55.9 | +35.7 | 2.77× | 0.8 |
 
-`MapArr` was **not** changed. It is used by `ReadBench`, `IteratorBench`, `DeleteBench`, `FootprintBench` and `Verify`, all
-of which depend on the null contract. `ShapeBench` carries its own single-probe arms instead.
+This is the cost of a delete **on a present key** — the hit path — including the shift and the index drop a hit necessarily causes. The wrapped control (`readOnlyWrapped` vs `deleteThenReadWrapped`) sits flat at 1.29× / 1.27× / 1.28× / 1.37×, so the growth with `n` is entirely the holder's shift.
 
-## How many cells an accurate guide needs
+It cannot show the miss-path fix: on a **hit** the index must still be dropped, because the shift moves every slot the sidecar holds. The fix is about the **miss**, measured separately (`tail-prefix.json` vs `tail-fixed.json`, jar-to-jar so the identical O(n) miss scan cancels), reading the **tail** slot:
 
-The capture is 6 columns × 5 rows × 4 ops = **120 cells, 17 minutes**. The decisions above are recoverable from **72**:
+| size | miss+read, index dropped | miss+read, index kept | saving |
+| --: | --: | --: | --: |
+| 5 | 34.8 | 33.7 | −1.1 |
+| 13 | 35.7 | 35.1 | −0.5 |
+| 30 | 39.5 | 36.9 | −2.6 |
+| 50 | 41.6 | 37.3 | **−4.4** |
 
-| what | cells | why |
-| --- | --: | --- |
-| the monitor, read and write | 16 | 2 ops × 2 n × (bare + sync) × 2 map types. Everything else about the maps is flat |
-| the holder, bound/unbound, all 4 ops | 40 | 2 × 4 × 5 rows. The curves are monotone and near-linear |
-| the remainder | 16 | needed to close the crossover, not to state the result |
+Small, monotone in `n`, at the harness's resolution limit — no single cell clears 2σ, but all four point the same way and both controls sat flat across the two runs. It scales with `n` because a kept index answers in O(1) while a dropped one walks to the tail. Do not read more into it than that: the case for the change is the [invariant](#the-sidecar-invariant), not this table.
 
-**Three rows (5, 13, 50) recover every conclusion in this file**, because each curve is monotone and the crossovers are
-between rows rather than at them. The two extra rows (8, 30) refine the overwrite curve, which is nearly flat and could have
-been recovered from the three anchor rows without them.
+## copy
 
-**What is not worth cells:** more n above 50 (nothing populates a scope that big and every map is flat), the bare
-`LinkedHashMap` vs bare `HashMap` distinction (0.3 ns apart at every n — the linked list costs nothing on a `get`), or a
-fourth map shape.
+**Measured by** `SizingBench.templateCopy` / `templateCopyLinked` / `templateCopyWithBuild` / `templateCopyWithDistinctKeys` · `PopulateBench.populateTemplateCopy` · map controls `SizingBench.presizedDirectFill` / `presizeExact` (a fresh map sized so it never rehashes, filled once — the production shape; `templateCopyLinked` clones a template map, which nobody does).
 
-## Bars
+### The amortisation question
 
-Worst cell in the run is `putOverwriteHolderBound` at n=30, **±3.12 on 25.42** (12%). Everything else is under 9%, and the
-holder columns are mostly 1–6%. This is a decision-grade capture, not a ranking one — the difference between 12.5 and 13.4
-ns of monitor is real, and the between-column gaps that matter are 2–10×.
+`templateCopyWithBuild` builds the template inside the op, so:
 
-## Commands
-
-```sh
-./verify.bat
-java -jar target/benchmarks.jar "ShapeBench\." \
-	-p size=5,8,13,30,50 \
-	-f 2 -wi 3 -i 5 -w 500ms -r 500ms \
-	> test-output/matrix-study/shape-matrix.txt
-```
-
-## A guide: which table answers which question
-
-This file grew one capture at a time, so the sections are ordered by *when they were measured*, not by what they answer.
-That is how the delete lane stayed invisible. Use this instead of scanning headers:
-
-| your question | read | what it will not tell you |
-| --- | --- | --- |
-| what does a read cost? | GET hit / GET miss | anything with a delete in it — the index may be gone |
-| what does a write cost? | PUT overwrite | appends (see the invalidated table), growth (`growth.txt`) |
-| what does construction cost? | fnValues + `SizingBench.putBlind` | the drain that follows it |
-| **what does a delete cost?** | **DELETE** — the grid for the shift, *What the hygiene changed* for the index | the read *after* a delete, when the key is near the tail |
-| what does a whole call shape cost? | `dino` / JFR, not this file | this file is one op per invocation, never a whole UDF call |
-
-**Three traps this file sets:**
-
-1. **A table where the holder loses looks the same as one where it wins.** The four shape tables are all holder-friendly,
-   because none of them deletes. Read the op before the number.
-2. **An invalidated table stays in the file, marked.** The put-append table measured overwrites. It is marked in place rather
-   than deleted, because the marking is the lesson — but a grep for `put, append` still finds it first.
-3. **A single-op benchmark is not a workload.** Every cell here is one operation on a freshly built structure. The
-   production regression behind the delete section was **10.7% of a recording** and invisible in this file, because the
-   remove lane only hurts when a call shape does it in a loop.
-
-
-## What this does not answer
-
-- **CHM.** Not in this grid. It is flat at ~9 ns on reads from the earlier captures, so it sits between the bare maps and
-  the holder on a `get` and is beaten by the unbound holder on a `put`. It needs its own column only if the backend gate is
-  ever reopened.
-- **Order.** `arguments` is `TYPE_KV_LINKED`; nothing here measures declaration order. That is `test/ScopeOrdering.cfc`.
-- **Growth.** Ruled out by construction here; priced by `growth.txt`.
-- **Conversion.** Once `convert()` fires the holder answers through a map, which the map columns already cover.
-- **`local`'s exact shape.** Column 4 is it, but `local` is also array-backed before the bind, so the unbound holder
-  column is the closer model.
-- **Delete.** Deliberately outside this grid — it is the one op where the holder *loses*, and it needed its own capture
-  and its own section. See [DELETE](#delete-the-one-op-where-the-holder-loses) below.
-
-## DELETE: the one op where the holder loses
-
-**Status: measured in two lanes — read which one before quoting.** The four tables above make the holder look like a win
-across the board. Delete is the op where that stops being true, and this section exists because that fact was not in this
-file, so it was not in anyone's head when it mattered.
-
-**The lane matters more than the headline.** Every number in the older tables below called `bind()` in its refill, so it
-measured the **synced** lane — epoch + `setRelease` fences on top of the shift. The drain (`UDFImpl.resolveValues`) runs
-the **unbound** lane, which pays no fences: that is **~16 ns cheaper per delete, flat across all 12 cells**. Against the
-shipped `LinkedHashMap` unlink the unbound holder is **0.77–1.35×** — it *wins* in 7 of 12 cells, and only loses when
-the delete index sits in the head of a wide scope. The bound-lane tables below are still correct **as bound**, which is
-the published-scope question, not the drain's.
-
-`DeleteBench` was written for this and says so in its own header: *"the cost the design adds that today does not have:
-compaction on delete."* Today's bound scope deletes from a wrapped `LinkedHashMap`, which unlinks in O(1) and shifts
-nothing. The holder shifts the whole tail.
+- `templateCopyWithBuild − templateCopy` is the **one-time build cost**;
+- `B / ( putScan − templateCopy )` is the **call count at which caching pays**, B being the build cost.
 
 ### The numbers
 
-`test-output/delete-grid.json` / `delete-grid.txt`, 2026-12-08, JDK 25.0.5.1, `-f 3 -wi 3 -i 3 -w 500ms -r 500ms`, `-prof gc`,
-48 cells (`size=5,13,30,50` × `index=1,13,50` × 2 arms):
+*Provenance: construction gate as under [put](#the-construction-gate) — end-to-end, directional only; plus `jdk25-grid.txt` / `jdk27-grid.txt` (25.0.5.1+2 vs 27.0.1.0.2+1, both Temurin, both `UseAVX=3`/`MaxVectorSize=64`/`UseSuperWord=true`, 2026-11-29).*
+
+| occ | `templateCopy` (JDK 25) | `templateCopy` (JDK 27) |
+| --: | --: | --: |
+| 0 | 17.7 ± 0.3 | 18.1 ± 0.4 |
+| 1 | 44.3 ± 6.1 | 32.2 ± 1.5 |
+| 4 | 45.0 ± 1.7 | 39.5 ± 1.2 |
+| 13 | 68.8 ± 2.1 | 63.0 ± 3.3 |
+| 50 | 183.2 ± 8.1 | 180.4 ± 5.2 |
+
+Templates are mildly better on 27 at small n (−12% at 4, −8% at 13) — not enough to move a crossover. **The threshold is not a C2-version property**: every n=13 and n=50 cell is identical inside the bars across 25/27.
+
+### The map controls are not fair comparisons
+
+`presizedDirectFill` and `templateCopyLinked` both pay `Key.hashCode()` per entry where the holder pays one cached `long`. Neither is a fair "template" comparison against `templateCopy` — read them as "the map path", never as the holder's peer. `presizedDirectFill` at n=50: 555.6 ± 37.7 (JDK 25) vs `templateCopy` 183.2 ± 8.1.
+
+## remove
+
+**Measured by** `DeleteBench.removeUnbound` / `removeBound` (the holder, the two lanes) · `removeWrapped` / `removeWrappedUnbound` (controls — the bound `LinkedHashMap` unlink is the shipping baseline; the unbound wrapped arm is "a naive array delete", never the holder's peer, because `MapArr` has no `ARRAYCOPY_TAIL` path) · `DeleteReadBench.deleteThenRead*` / `missThenRead*` (the sidecar interaction — numbers under [get](#a-delete-costs-the-read-that-follows-it)) · `ShapeBench.delete*` (the CI delete gate) · `ScanBench.removePhase2` / `deleteReinsertSidecar` / `deleteReinsertShuffled` (the tombstone revisit).
+
+`DeleteBench` says so in its own header: *"the cost the design adds that today does not have: compaction on delete."* Today's bound scope deletes from a wrapped `LinkedHashMap`, which unlinks in O(1) and shifts nothing. The holder shifts the whole tail.
+
+### The lane matters more than the headline
+
+Every number in the older tables called `bind()` in its refill, so it measured the **synced** lane — epoch + `setRelease` fences on top of the shift. The drain (`UDFImpl.resolveValues`) runs the **unbound** lane, which pays no fences: **~16 ns cheaper per delete, flat across all 12 cells**. Against the shipped `LinkedHashMap` unlink the unbound holder is **0.77–1.35×** — it *wins* in 7 of 12 cells, and only loses when the delete index sits in the head of a wide scope. The bound-lane tables are still correct **as bound** — the published-scope question, not the drain's.
+
+### The numbers
+
+*Provenance: `test-output/delete-grid.json` / `.txt` — DeleteBench, Windows 11, 8 cpus, JDK 25.0.5.1 Temurin, `-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc`, `size=5,13,30,50` × `index=1,13,50`, 2026-12-08. The collapsed-baseline capture `delete-grid-collapsed.json` supersedes `delete-grid-unbound-v2.json`; compare script `test-output/compare-collapse.py`.*
 
 | size | arm | idx=1 | idx=13 | idx=50 |
 | --: | --- | --: | --: | --: |
@@ -306,7 +267,7 @@ nothing. The holder shifts the whole tail.
 | 30 | **1.76×** | 1.56× | 1.32× |
 | 50 | **1.89×** | **1.88×** | 1.43× |
 
-And the holder's penalty in ns, which is what the shift actually costs on top of the wrapped map:
+And the holder's penalty in ns, what the shift actually costs on top of the wrapped map:
 
 | size | idx=1 | idx=13 | idx=50 |
 | --: | --: | --: | --: |
@@ -315,18 +276,13 @@ And the holder's penalty in ns, which is what the shift actually costs on top of
 | 30 | 32.7 | 25.2 | 13.5 |
 | 50 | **36.8** | **36.6** | 17.9 |
 
-Both arms are delete-then-re-add (`remove( keys[ targetIdx ] )` then `put( keys[ targetIdx ], index )`), so the number
-covers a remove *and* an append, and both arms pay it.
+**Monotone in both directions, exactly as the shift model predicts.** The penalty grows with `n` (more slots to shift) and shrinks as `index` moves to the tail (`tail = n − 1 − index` gets shorter). `(50, idx=1)` shifts 49 slots and costs **36.8 ns**; `(5, idx=50)` clamps to the tail slot and costs **9.2 ns** — the `index=50` on `size=5` clamps to `targetIdx = 4`, which is why the `size=5` row is flat.
 
-**It is monotone in both directions, exactly as the shift model predicts.** The penalty grows with `n` (more slots to shift)
-and shrinks as `index` moves to the tail (`tail = n - 1 - index` gets shorter). The two extremes are the model's two corners:
-`(50, idx=1)` shifts 49 slots and costs **36.8 ns** over the wrapped map; `(5, idx=50)` clamps to the tail slot and costs
-**9.2 ns**. That `index=50` on `size=5` clamps to `targetIdx = 4` is why the `size=5` row is flat — every index column is
-really the same slot.
+Both arms are delete-then-re-add (`remove( keys[ targetIdx ] )` then `put( keys[ targetIdx ], index )`), so the number covers a remove *and* an append, and both arms pay it.
 
-**The old single figure — 78.17 vs 47.12 at `size=13, index=1` = 1.66× — reproduces at 1.61× on 3 forks × 3 iterations.**
-The `-wi 1 -i 1` capture in `delete.txt` was directionally sound; it just had no error bars and no other cells.
+### Cross-arch / JDK — CI round 68
 
+*Pending: run 48093414076, delete gate, jdk 25+27 × arm/x86/macos. The table lands when the `perf-matrix` artifact does — ratios only, per the standing rule.*
 
 ### Why it matters more than its share of the workload
 
@@ -334,148 +290,30 @@ A single delete is not the risk. The risk is the shape that deletes a lot, and t
 
 | shape | who | why it hurts |
 | --- | --- | --- |
-| the drain | `UDFImpl.resolveValues` — `values.remove( name, _null )` per declared arg | removes every declared key from a transient struct, so the cost is O(n²) in the arg count, and it is on **every** UDF call with arguments |
+| the drain | `UDFImpl.resolveValues` — `values.remove( name, _null )` per declared arg | removes every declared key from a transient struct: O(n²) in the arg count, on **every** UDF call with arguments |
 | the rest tail | `while ( values.remove( ArgumentIntKey.init( pos ), _null ) != _null )` | `k + 1` scans of a shrinking array from index 0 — O(k·n), and the terminating miss has no hit to pay for it |
 | `structDelete` in a loop | CFML application code | plain O(n) per delete, O(n²) to drain a scope |
 
-The drain is measured on the production workload and it is not small: in the kvonly2 soak round `compact` was **6.1% of
-the whole recording** and the remove lane together **~10.7%**. See
-`lucee-projects/runtime/scope-pool/kv-phase-14-remove-compact.md` for that capture. This file's job is only to make sure
-nobody reads the four tables above and concludes the holder wins everywhere.
+The drain is measured on the production workload and it is not small: in the kvonly2 soak round `compact` was **6.1% of the whole recording** and the remove lane together **~10.7%** — 9.9% of it the unbound lane, the one the drain actually runs.
 
-### The sidecar interaction — a delete-heavy workload degrades *reads* too
+### Caveats, stated plainly
 
-`remove( Key )` calls `dropIndex( h )` **unconditionally, before the scan**. On a hit that is fine. On a miss nothing was
-written and the index is destroyed anyway, so every subsequent read on that holder falls back to the linear scan until
-something rebuilds it.
+1. **`@Setup( Level.Invocation )` rebuilds the holder every invocation, and it dominates.** Both arms refill at `2 × size` puts plus two `bind()` calls, so every ns/op includes a full construction: **B/op is ~57 per slot, flat in `size`**. **No absolute ns/op in this section is a delete cost.** The ratios are sound because both arms carry the identical refill, and so are the ns deltas *if* the refill is the same in both — which the near-constant `removeWrapped` column (40.4–44.9 ns across every cell) is evidence for.
+2. **`removeWrapped` is flat at ~41–45 ns across all 12 cells** — the control. A wrapped map's delete does not care about `n` or position. Every movement in the `removeBound` column is the shift.
+3. **Delete-then-re-add, not bare delete.** The re-add goes to the tail, so the holder's next remove at a small index shifts a table that has drifted. Unchanged across arms, so it does not bias the ratio — but it is not a pure delete either.
+4. **One box, one JDK, single-threaded** (until round 68 lands). Nothing here says what a *concurrent* delete costs, and the synced lane's EPOCH fences are a different code path from the unbound one.
 
-That means the cost of the drain is not just the shift: it is the shift *plus* every read after it losing its index. A
-scope that takes one `structDelete` and then reads a lot is measurably worse than one that never deleted, and the four
-tables above (all measured on a freshly populated, never-deleted holder) cannot see that.
+### The footgun — `compactShifted`, one body by design
 
-**The `h.map != null` branch is the exception** — the sidecar indexes `hashes`/`data`, and a map remove never shifts them,
-so that lane's drop is not justified by compaction at all.
+**The porting constraint, not a refactor note.** The shift body existed **twice** — an unbound plain-store `compact( Holder, int )` and a synced inline shift inside `removeBound` — the duplication being the concurrency contract, not laziness: unbound has no concurrent reader, so plain stores suffice. Two copies of one algorithm, both gated on `ARRAYCOPY_TAIL` (12), kept in step by a javadoc convention that said *change one, change the other*. **The convention had already failed once: the spike got the hygiene, `lucee8/core` did not.** A fix lands twice or lands half.
 
-#### Measured: what a delete costs the read that follows it
-
-`test-output/delete-read-grid.json`, 2026-12-08, JDK 25.0.5.1, `-f 3 -wi 3 -i 3`, class `bench.DeleteReadBench`.
-Each invocation rebuilds the holder and re-attaches the index, then reads (`readOnlyArm`) or deletes-then-reads
-(`deleteThenReadArm`). Both arms read a **bound** holder, so both take `getArm`'s `synced` branch — `getArmBound`'s seqlock
-loop with EPOCH loads, not a bare `s.get()`.
-
-| size | read only | delete+read | delta | ratio | ± |
-| --: | --: | --: | --: | --: | --: |
-| 5 | 20.7 | 38.4 | +17.7 | 1.85× | 0.5 |
-| 13 | 21.3 | 50.3 | +29.0 | 2.36× | 0.7 |
-| 30 | 21.2 | 56.0 | +34.8 | 2.64× | 0.9 |
-| 50 | 20.1 | 55.9 | +35.7 | 2.77× | 0.8 |
-
-**What this table is:** the cost of a delete **on a present key** — the hit path — including the shift and the index drop that
-a hit necessarily causes. The wrapped control (`readOnlyWrapped` vs `deleteThenReadWrapped`) sits flat at 1.29× / 1.27× /
-1.28× / 1.37×, so the growth with `n` is entirely the holder's shift. Use this table to answer "what does deleting from a
-wide scope cost", **not** "what did the hygiene fix buy" — see below.
-
-**What it cannot show:** the hit-path `dropIndex` change. On a **hit** the index must still be dropped, because `compact`
-shifts every slot the sidecar holds. A hit cannot keep its index, so this table measures the path the hygiene change
-deliberately leaves alone.
-
-The fix is about the **miss** path. Measured separately (`tail-prefix.json` vs `tail-fixed.json`, jar-to-jar so the identical
-O(n) miss scan cancels), reading the **tail** slot:
-
-| size | miss+read, index dropped | miss+read, index kept | saving |
-| --: | --: | --: | --: |
-| 5 | 34.8 | 33.7 | −1.1 |
-| 13 | 35.7 | 35.1 | −0.5 |
-| 30 | 39.5 | 36.9 | −2.6 |
-| 50 | 41.6 | 37.3 | **−4.4** |
-
-**Small, monotone in `n`, and at the harness's resolution limit.** No single cell clears 2σ, but all four point the same way
-and both controls (`readOnlyArm`, `hit+read`) sat flat across the two runs — the host did not move, so the consistent direction
-is a real if small effect. It scales with `n` because a kept index answers in O(1) while a dropped one walks to the tail.
-
-Do not read more into it than that. The case for the change is the invariant in *What the hygiene changed* below, not this
-table: the rest tail terminates with a **guaranteed miss on every call**, and the saving compounds per call rather than per
-key.
-
-
-
-### Caveats on this capture, stated plainly
-
-1. **`@Setup( Level.Invocation )` rebuilds the holder every invocation, and it dominates the measurement.** Both arms are
-   refilled at `2 × size` puts plus two `bind()` calls, so every ns/op above includes a full construction. The allocation
-   confirms it: **B/op is ~57 per slot and flat in `size`** (920 / 1,384 / 3,392 / 5,680 at `size=5/13/30/50`, i.e.
-   `2 × size` puts × ~28 B). **No absolute ns/op in this section is a delete cost.** The ratios are sound because both arms
-   carry the identical refill, and so are the ns deltas *if* the refill is the same in both — which the near-constant
-   `removeWrapped` column (40.4–44.9 ns across every cell) is evidence for.
-2. **`removeWrapped` is flat at ~41–45 ns across all 12 cells**, which is the control: a wrapped map's delete does not care
-   about `n` or position. Every movement in the `removeBound` column is the shift.
-3. **Delete-then-re-add, not bare delete.** The re-add goes to the tail, so the holder's next remove at a small index shifts a
-   table that has drifted. Unchanged across arms, so it does not bias the ratio — but it is not a pure delete either.
-4. **Still one box, one JDK.** Windows 11, 8 cpus, JDK 25.0.5.1 (Temurin), single-threaded. Nothing here says what a
-   *concurrent* delete costs, and the synced lane's `EPOCH` fences are a different code path from the unbound one measured.
-
-
-### What to do about it
-
-- **The remove lane's own spec** is `kv-phase-14-remove-compact.md`. It records the fix: the fast path stops removing
-  entirely (`resolveValuesFast` walks instead), the lane is quarantined into `resolveValuesSlow`, and the sidecar drop
-  moves onto the hit path. Read that before designing anything that deletes.
-- **Do not use the holder's delete in a loop** without measuring it first. If a code path deletes per iteration, that is a
-  scan-and-shift per iteration.
-- **`structDelete` on a wide scope is the case to worry about**, not the narrow one. At n=5 the shift is a handful of
-  slots; at n=50 it is a 50-slot `System.arraycopy` per delete.
-
-### What the hygiene changed
-
-Three changes to `bench/KeyValueArrHashed.java`, gated on `bench.Verify` **PASS** (including the four arm-3 index arms: stale
-index under concurrency, grow drops the index, reset clears it, index read storm):
-
-1. **`dropIndex` is dropped only when it buys something.** `remove( Key )` no longer invalidates the index before scanning.
-   The drop now sits inside the two `removeBound` hit blocks, and in the `h.map != null` branch of `remove` — which keeps an
-   **unconditional** drop, because the sidecar indexes `hashes`/`data` and a map remove never shifts them.
-2. **`compact( Holder, int )`** — the `n` parameter is gone; the body reads `x.count` itself.
-3. **The synced twin is documented** in `compact`'s javadoc, with *change one, change the other*.
-
-**The effect is on the miss path, and it is binary, not incremental.** Measured directly against the holder state:
-
-| after… | index present | why |
-| --- | :---: | --- |
-| `attachSidecar` | yes | |
-| a **hit** `remove` | **no** | `compact` shifts every slot the sidecar holds, so the index cannot survive |
-| a **miss** `remove` | **yes** | nothing shifted, so there was nothing to invalidate |
-
-Before the change every lane read `no`; after it, the third row is `yes`. That matters because the rest tail in
-`UDFImpl.resolveValues` terminates with a guaranteed **miss** on every call — that miss was destroying the index for nothing.
-
-**The shift lane did not move, which is the correct result** — none of the three touches the shift:
-
-| | mean ratio delta | sd | n |
-| --- | --: | --: | --: |
-| `removeBound / removeWrapped`, before → after | **−0.029** | 0.064 | 12 |
-
-Indistinguishable from zero, no systematic direction. The `removeWrapped` control sat flat at 41–44 ns across both runs, so the
-host was stable; per-cell deltas ran −0.12 to +0.05.
-
-**This is not a delete speedup.** The shift is still O(n) per remove and, against the shipped unlink, an
-**unbound** holder is 0.77–1.35× a wrapped map depending on `n` and index (the 1.2–1.9× figure was the **bound** lane,
-which the drain never runs). What changed is that a *miss* — which shifts nothing — no longer destroys an index it had no
-reason to touch. Two independent costs; one fixed.
-
-### The collapse: `compactShifted` — one body, measured free
-
-The hygiene section above documented the synced twin with *change one, change the other*. That convention had already
-failed once (the spike got the fix, `lucee8/core` did not), so the two bodies were collapsed into one:
+The fix is one body:
 
 ```java
 private void compactShifted( Holder x, int index, boolean synced )
 ```
 
-The `synced` flag controls the epoch/fence/release-store bookkeeping; the shared body — `ARRAYCOPY_TAIL` gate, both
-`arraycopy` calls, the scalar fallback, the `hs[last] = 0L` clear — exists once. Both call sites in `removeBound`
-pass the constant, so the JIT folds the branch per site.
-
-**Measured:** `test-output/delete-grid-collapsed.{json,txt}`, same parameters as the baseline (`-f 3 -wi 3 -i 3
--w 500ms -r 500ms`), 4 arms × 12 cells:
+The `synced` flag controls the epoch/fence/release-store bookkeeping; the shared body — `ARRAYCOPY_TAIL` gate, both `arraycopy` calls, the scalar fallback, the `hs[last] = 0L` clear — exists once. Both call sites in `removeBound` pass the constant, so the JIT folds the branch per site. Measured: the branch costs nothing —
 
 | arm | mean delta | verdict |
 | --- | ---: | --- |
@@ -484,79 +322,89 @@ pass the constant, so the JIT folds the branch per site.
 | `removeWrappedUnbound` (control) | +1.6 ns | not touched — harness noise |
 | `removeWrapped` (control) | +1.1 ns | same |
 
-The controls moved by the same amount as the real arms. The branch is under 1 ns at n≤50, next to a 50-slot
-`arraycopy`. One body, source of truth, zero cost.
+The controls moved by the same amount as the real arms. Under 1 ns at n≤50, next to a 50-slot `arraycopy`. One body, source of truth, zero cost.
 
-`delete-grid-collapsed.json` supersedes `delete-grid-unbound-v2.json` as the current baseline.
+**The two populations, and why the flag exists:**
 
-Compare script: `test-output/compare-collapse.py`.
+| | unbound (`synced=false`) | synced (`synced=true`) |
+| --- | --- | --- |
+| who | never published: the drain's `values`, a pooled `newArgs` before recycle | anything escaped, or a pooled scope republished |
+| concurrency | none — plain stores suffice | readers outside the lock: odd/even `EPOCH`, `storeStoreFence`, `ELEMENT`/`COUNT` `setRelease` |
+| fix cost | cheap — no fences, no epoch | the concurrency contract; every fence statement is load-bearing |
+
+**Rules for the port:**
+
+1. **Lift from the spike, not from core.** Core still carries the old shape — `compact( Holder, int, int )` taking `n`, `dropIndex` hoisted into `remove(Key)`. Lifting from core puts the fix in twice, differently.
+2. **Order of landing is the trap.** Hygiene lift first (hit-path `dropIndex`, `compact` without `n`), then the collapse against the lifted shape, then port the collapsed body back and make `resolveValuesSlow`'s copy read from it. Collapse first and you unify the *old* shape, and the lift has to re-split it.
+3. **The sidecar invariant travels with it** — hit-path drop only, `h.map != null` keeps its unconditional drop. See [the invariant](#the-sidecar-invariant).
+
+### The tombstone alternative, and why the shift exists
+
+The shift is not an accident — it is what `TYPE_KV_LINKED` costs. `arguments` must iterate in declaration order, so the holder compacts live pairs instead of tombstoning, because `ArgumentImpl.getE(int)` indexes positionally. `ScanBench` carries the tombstone design (`deleteReinsertSidecar` / `deleteReinsertShuffled`) for the day that constraint is revisited; against `removePhase2` in the same capture (`test-output/r49-legC-deletes.txt`) it is the comparison to run.
+
+### What to do about it
+
+- **The remove lane's own spec** is `kv-phase-14-remove-compact.md`: the fast path stops removing entirely (`resolveValuesFast` walks instead), the lane is quarantined into `resolveValuesSlow`, and the sidecar drop moves onto the hit path. Read that before designing anything that deletes.
+- **Do not use the holder's delete in a loop** without measuring it first. If a code path deletes per iteration, that is a scan-and-shift per iteration.
+- **`structDelete` on a wide scope is the case to worry about**, not the narrow one. At n=5 the shift is a handful of slots; at n=50 it is a 50-slot `System.arraycopy` per delete.
 
 ### Commands
 
 ```sh
-# the baseline grid above — RUN 2026-12-08. Invoke java directly and quote every -p.
+# the delete grid. Invoke java directly and quote every -p.
 # Do NOT drive this through run.bat from Git Bash: MSYS re-tokenises a batch file's arguments, so
 # "size=5,13,30,50" arrives as size 5 13 30 50 and JMH dies with 'Unable to parse parameter string "size"'.
-# run.bat is unchanged and works when invoked from cmd with properly quoted args.
 java -jar target/benchmarks.jar -prof gc -rf json -rff test-output/delete-grid.json "DeleteBench\." \
 	-p "size=5,13,30,50" -p "index=1,13,50" \
 	-f 3 -wi 3 -i 3 -w 500ms -r 500ms \
 	> test-output/delete-grid.txt
 
-# the unbound lane — RUN 2026-12-08, capture delete-grid-unbound-v2. Same command; DeleteBench now carries four arms
-# (removeUnbound / removeBound / removeWrapped / removeWrappedUnbound), so "DeleteBench\." picks them all up.
-# The FIRST run of this (delete-grid-unbound.json) is CONTAMINATED: a shared @Setup(Level.Invocation) built all four
-# structures, so every cell reported gc.alloc.rate.norm = 8280 B/op and -prof gc discriminated nothing. DeleteBench
-# now uses one @Group per arm; allocation is per-arm (368 / 368 / 1056 / 176). Do not quote the first run.
-
-# the phase-2 remove against the tombstone design, leg C
+# the phase-2 remove against the tombstone design
 java -jar target/benchmarks.jar "ScanBench.(removePhase2|deleteReinsertShuffled)" \
 	-p size=5,13,50 -p occupancy=13 \
 	-f 2 -wi 3 -i 5 -w 500ms -r 500ms \
 	> test-output/delete-vs-tombstone.txt
 ```
 
-### The tombstone alternative, and why the shift exists
+DeleteBench carries one `@Group` per arm so allocation is per-arm (368 / 368 / 1056 / 176 B/op). The first unbound capture (`delete-grid-unbound.json`) is **contaminated** — a shared `@Setup( Level.Invocation )` built all four structures, every cell reported 8280 B/op, `-prof gc` discriminated nothing. Do not quote the first run.
 
-The shift is not an accident — it is what `TYPE_KV_LINKED` costs. `arguments` must iterate in declaration order, so the
-holder compacts live pairs instead of tombstoning, because `ArgumentImpl.getE(int)` indexes positionally. `ScanBench`
-carries the tombstone design (`deleteReinsertSidecar` / `deleteReinsertShuffled`) for the day that constraint is
-revisited; against `removePhase2` in the same capture (`test-output/r49-legC-deletes.txt`) it is the comparison to run.
+## enumeration
 
+**Measured by** `IteratorBench.entryHolder` / `entryLinked` / `keysArray` (the walk a bound scope hands to `for-in` / `structEach`) · `ShapeBench.getHitStride2*` (the stride-2 read) · `ReadBench.keys*` / `getAt*` (positional read — `structKeyArray()`, 0-based, `NOT_FOUND` past the end, as the holder is).
 
-## fnValues: the `toFunctionValues` fill, scan vs blind vs reverse
+### The walk
 
-**Status: measured twice — the 2026-12-07 capture is the broken baseline, the 2026-12-08 single capture is the
-current word.** Three arms model the three ways `Caster.toFunctionValues` could pour a named-arg array into a fresh
-holder: the shipped per-slot `put()` with its O(n²) duplicate scan, a blind append (no dedupe, the floor), and blind
-append + one `dedupeLastWins()` reverse sweep (the `commitReverse()` candidate). All-distinct keys throughout; a
-duplicate population moves the reverse arm's compaction but not the shape of the crossing.
+*Provenance: `test-output/iterator.txt` — IteratorBench, `-f 2 -i 2`, Java 21, 2026-11-27.*
 
-**The first capture's reverse column lied.** The dedupe it ran was the backwards-packing loop whose inner scan
-checked `[w+1, n)` - dead, uncompacted territory - so on all-distinct keys `w` never moved and every comparison hit
-an empty range: the reverse arm measured blind + ~5 ns of overhead, the dedupe itself ~0 ns. The fixed dedupe
-(forward mask scan + batch compaction, then re-written to the struct's overwrite semantics - earliest slot, last
-value - and proven 11/11 against the LinkedHashMap reference through a `putBlind` fill) does the real O(n²) scan,
-and the crossing it was supposed to produce never appears.
+| size | `entryHolder` | `entryLinked` | `keysArray` | holder B/op | linked B/op | keys B/op |
+| --: | --: | --: | --: | --: | --: | --: |
+| 1 | 2.21 | 1.46 | 4.88 | ~0 | ~0 | 24 |
+| 8 | 13.29 | 10.05 | 11.49 | ~0 | ~0 | 48 |
+| 13 | 18.97 | 16.71 | 16.34 | ~0 | ~0 | 72 |
+| 50 | 75.27 | 62.04 | 53.60 | ~0 | ~0 | 216 |
 
-### Capture provenance
+The bar is `LinkedHashMap`, which hands back the live `Node` and allocates nothing. The reused `Entry` meets it — `gc.count` ~0 at every size. The holder walks **1.21–1.52× slower** than the linked map, which is the epoch re-validation per step; it costs less than `keysArray` allocates, and `keysArray` is slower than the holder at 1 and 8 while paying 24–216 B/op for the key array.
 
-| | |
-| --- | --- |
-| files | `test-output/fnvalues-dedupe-fix.txt` (2026-12-08, current); `fnvalues-final.txt` + `fnvalues-small.txt` (2026-12-07, broken baseline) |
-| class | `bench.SizingBench` — `fnValuesScan`, `fnValuesBlind`, `fnValuesReverse` |
-| host | Windows 11 10.0, amd64, **8 cpus** |
-| jdk | 25.0.5.1+2-LTS (Temurin) — the same JDK as the broken capture |
-| flags | `-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc` (current); `-f 2 -wi 3 -i 3 -w 500ms -r 500ms` and `-f 2 -wi 5 -i 5 -w 1s -r 1s` (old) |
-| sweep | default occupancy grid `0,1,3,8,13,15,50` (current); `1,2,3,5,8,10,13,25,50,100,200,300,500` (old) |
+### The guarantee
 
-The holder is presized to `occupancy` so no cell triggers a `grow()`. The fill writes a boxed `Integer` per slot as
-the cheapest stand-in for a `FunctionValueImpl` name+value pair. All three arms pay the same construction and the same
-presize; the only difference is the fill's duplicate handling.
+Declaration order, one reused `Entry`, one validated `getAtPair` per step. `TYPE_KV_LINKED` is what makes it a guarantee rather than a hope — and it is the same order the delete lane's shift preserves.
 
-### The table — single capture, 2026-12-08
+## populate
 
-ns/op, average time. Bold is the fastest in the row.
+**Measured by** `PopulateBench.*` — the `populate*` / `refill*` grids (cursor window, sidecar fills, recycled-holder refills) · `SizingBench.fnValuesScan` / `fnValuesBlind` / `fnValuesReverse` (the fill arms) · `SizingBench.presizeExact` / `presizeFloor16` / `lazyStart` / `constructEmpty` (initial capacity) · `BindBench.bindFlag` / `bindConvertAndWrap` · oracles `DedupeProbe` / `Verify`.
+
+### The two fills, and the contract
+
+`putHolder` is the scanning fill: per-slot `put`, duplicates resolved by a linear scan, overwrite in place — **first position, last value**. `putBlind` is the floor: append, no scan, no dedupe. `dedupeLastWins()` is the blind fill's cleanup half, and its contract is the struct's:
+
+- **Earliest occurrence survives at its own slot, carrying the LAST value.** Every later occurrence dies. Dedupe only ever runs after a blind fill — its job is to reproduce what `putHolder`'s scan would have produced.
+- Confirmations walk ascending, so each confirmed match copies its value into the surviving slot before nulling itself — the last confirmation's value is the one that lands, no separate last-occurrence search.
+- A slot a previous step nulled reads dead (`hs[i] == 0L`) and is skipped; `dropped == 0` fast-exits before compaction.
+- Oracle: `DedupeProbe`, **11/11** against the `LinkedHashMap` reference through a `putBlind` fill. The probe's earlier `put` fill masked every duplicate — `putHolder` deduped in place before dedupe ever saw them — which is how a broken dedupe once measured ~0 ns.
+
+### fnValues: scan vs blind vs reverse
+
+*Provenance: `test-output/fnvalues-dedupe-fix.txt` — SizingBench.fnValues*, Windows 11, 8 cpus, JDK 25.0.5.1 Temurin, `-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc`, occupancy grid `0,1,3,8,13,15,50`, 2026-12-08. The holder is presized to `occupancy` so no cell triggers a `grow()`; the fill writes a boxed `Integer` per slot. All three arms pay the same construction and presize; the only difference is the fill's duplicate handling. All-distinct keys throughout.*
 
 | n | scan (shipped) | blind (floor) | reverse (fixed dedupe) | rev−scan | winner |
 | --: | --: | --: | --: | --: | :--- |
@@ -568,96 +416,49 @@ ns/op, average time. Bold is the fastest in the row.
 | 15 | 112.08 ± 1.53 | **91.55** ± 1.58 | 117.36 ± 1.82 | +5.28 | blind |
 | 50 | 412.89 ± 5.81 | **291.11** ± 4.15 | 484.42 ± 11.71 | +71.53 | blind |
 
-### What it says
+**1. Reverse never crosses scan.** It ties at n=8/13 (gaps of 0.46/0.57 ns, inside the error bars — at 13 the scan cell's own ±7.51 is wider than the gap), then loses: +5.28 ns at 15, +71.53 ns (17%) at 50.
 
-**1. Reverse never crosses scan.** It ties at n=8/13 (gaps of 0.46/0.57 ns, inside the error bars - at 13 the scan
-cell's own ±7.51 is wider than the gap), then loses: +5.28 ns at 15, +71.53 ns (17%) at 50. The old table's
-"reverse wins from n≥8" was the broken dedupe's empty-range scan, not the dedupe's cost.
+**2. The O(n²) mask build is the whole cost.** All-distinct is both the common case and dedupe's worst case: every live slot pays a full forward scan and finds nothing. The `dropped == 0` fast exit saves the compaction but not the scan — at n=50 that is 1225 hash compares for a result of zero.
 
-**2. The O(n²) mask build is the whole cost.** All-distinct is both the common case and dedupe's worst case: every
-live slot pays a full forward scan and finds nothing. The `dropped == 0` fast exit saves the compaction but not the
-scan - at n=50 that is 1225 hash compares for a result of zero.
+**3. Blind stays the floor.** 29% under scan at n=50 (291 vs 413 ns), with reverse tracking 1.66× blind there. The reverse arm's remaining argument is a duplicate-heavy fill, where the compaction removes work for later slots — a population the bench grid does not produce and no call site has shown yet.
 
-**3. Blind stays the floor.** 29% under scan at n=50 (291 vs 413 ns), with reverse tracking 1.66× blind there. The
-reverse arm's remaining argument is a duplicate-heavy fill, where the compaction removes work for later slots - a
-population the bench grid does not produce and no call site has shown yet.
+Faster-scan candidates (OR-reduction, tile-vs-tile, probe table) are filed in `kv-phase-14-dedupe.md` §Phase-2 candidates, scored against these numbers.
 
-### The broken baseline (2026-12-07)
+### The cursor window — the pooling verdict
 
-Kept because it is the evidence of how the artifact hid. The reverse column was measured with the broken dedupe;
-the scan and blind columns do not call dedupe and stand.
+*Provenance: CI round 62, 2026-12-05, JDK 25, arm64 + x86 legs (different runner hardware, different vector flags — ratios cancel the host). Sweep 5,8,13,30,50,100 · `-f 3 -wi 3 × 500ms -i 8 × 500ms` · `-prof gc`.*
 
-| n | scan (shipped) | blind (floor) | reverse (`commitReverse`) | rev−scan | winner |
-| --: | --: | --: | --: | --: | :--- |
-| 1 | **12.94** ± 0.04 | 12.96 ± 0.03 | 18.32 ± 0.03 | +5.38 | scan |
-| 2 | 19.28 ± 0.03 | **18.59** ± 0.06 | 23.94 ± 0.06 | +4.67 | scan |
-| 3 | 26.02 ± 0.06 | **24.10** ± 0.06 | 29.96 ± 0.06 | +3.94 | scan |
-| 5 | 40.02 ± 0.10 | **35.20** ± 0.21 | 41.54 ± 0.17 | +1.52 | scan |
-| 8 | 62.13 ± 0.11 | **52.09** ± 0.17 | 59.29 ± 0.11 | −2.84 | **reverse** |
-| 10 | 75.32 ± 0.10 | **62.57** ± 0.17 | 70.54 ± 0.35 | −4.78 | **reverse** |
-| 13 | 96.24 ± 0.40 | **80.12** ± 1.40 | 89.91 ± 5.52 | −6.33 | **reverse** |
-| 25 | 189.07 ± 1.34 | **147.42** ± 2.27 | 160.31 ± 3.14 | −28.76 | **reverse** |
-| 50 | 410.25 ± 5.70 | **288.84** ± 2.66 | 317.73 ± 3.74 | −92.52 | **reverse** |
-| 100 | 971.11 ± 8.70 | **581.30** ± 10.95 | 641.20 ± 3.10 | −329.91 | **reverse** |
-| 200 | 2853.14 ± 37.11 | **1213.26** ± 41.51 | 1307.51 ± 19.94 | −1545.62 | **reverse** |
-| 300 | 5195.27 ± 70.20 | **1881.56** ± 49.97 | 1987.45 ± 8.21 | −3207.82 | **reverse** |
-| 500 | 12454.46 ± 392.69 | **3102.51** ± 43.68 | 3331.58 ± 11.60 | −9122.89 | **reverse** |
+`populateHolderCursor` / `refillHolderBare`, same capture, same recycled holder: the `beginBulk`/`endBulk` window against the holder's own put loop. This is the number phase 10 has to beat:
 
-The old read - threshold n≈6–7, "the margin only grows" (23% at n=50, 73% at n=500), the fit
-`reverse: -12.98 + 6.672·n` - was built entirely on the ~0 ns dedupe. The fixed dedupe is O(n²) on the mask build,
-the same shape as the shipped `putHolder` duplicate scan, so the reverse arm was never O(n) in the first place.
+| n | arm64 | x86 |
+| --: | --: | --: |
+| 5 | 0.50 | 0.48 |
+| 8 | 0.45 | 0.39 |
+| 13 | 0.38 | 0.38 |
+| 30 | 0.29 | 0.33 |
+| 50 | 0.24 | 0.27 |
+| 100 | 0.17 | 0.19 |
 
-### Commands
+**The window is 2.1–2.5× cheaper than the bare put loop at n=5, and 5–6× cheaper by n=100**, on both microarchitectures, same direction, same shape. The ratio falls with n because the bare loop's cost grows with the scan while the window's does not.
 
-```sh
-# current - single capture, three arms, default occupancy grid
-java -jar target/benchmarks.jar "SizingBench.fnValues" \
-	-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc \
-	-rf json -rff test-output/fnvalues-dedupe-fix.json \
-	> test-output/fnvalues-dedupe-fix.txt
+### The allocation half
 
-# broken baseline - large-n ladder + small-n floor (2026-12-07)
-java -jar target/benchmarks.jar "SizingBench.fnValues" \
-	-p occupancy=13,25,50,100,200,300,500 \
-	-f 2 -wi 3 -i 3 -w 500ms -r 500ms \
-	> test-output/fnvalues-final.txt
+B/op per op at n=100, the size where the verdict is decided — identical on both runners:
 
-java -jar target/benchmarks.jar "SizingBench.fnValues" \
-	-p occupancy=1,2,3,5,8,10 \
-	-f 2 -wi 5 -i 5 -w 1s -r 1s \
-	> test-output/fnvalues-small.txt
-```
+| cell | B/op at n=100 | note |
+| --- | --: | --- |
+| `populateHolderCursor` | **0.005** | the cursor fill allocates nothing |
+| `refillCursorSidecar*` / `refillFloorSidecarIL` | 0.006–0.008 | refills are free, as designed |
+| `refillHolderBare` | 0.025 | the bare put loop, still free |
+| `populateCursorSidecar` | 528 | one sidecar node per slot |
+| `populateHolderCold` | 1712 | the cold path's growth copies |
+| `populateFloorSidecarInterleaved` | 2264 | the interleaved floor arms allocate the most |
 
----
+The sidecar's fill cost is structural: `CursorSidecar` pays 48 B/op per slot batch (48/80/144/272/528 at n=5..100, one allocation per 8 slots), `FloorSidecarInterleaved` 296 at n=5 rising to 2264. The cursor fill wins on time **and** allocates nothing — that combination is what makes it the shipping candidate.
 
-# CI rounds — what the GitHub runners measured, and where the captures live
+### The grids
 
-**Ratios only, always.** A GitHub runner moves 10-20% between runs, which is bigger than most of the gaps
-this repo resolves, so no absolute ns/op off a shared runner is quotable. Two cells from the SAME capture
-cancel the host's systematic error, which is why `ci/matrix.awk` runs with `ratios=1` in the compare job.
-Each round's merged tables land as the `perf-matrix` artifact (`matrix.md`); the per-leg captures are
-`r<round>-<gate>` folders of `gate.txt` (host header), `rNN-<gate>.txt` (the full JMH capture) and
-`alloc.txt`.
-
-## Round 62 — arm3build + arm3unbound, 2026-12-05, JDK 25
-
-**Status: measured. `test-output/ci/r62/`, four legs, every one `RC=0`.** Two gates, two runners each.
-
-| leg | runner | cpu | vector flags |
-| --- | --- | --- | --- |
-| arm3build | `ubuntu-24.04-arm` | aarch64 nproc=4 (arm runners report no model name) | `PartialInlineSize=16 MaxVectorSize=16 UseSuperWord=true` |
-| arm3build | `ubuntu-24.04` | Intel Xeon 6975P-C | `PartialInlineSize=32 MaxVectorSize=64 UseAVX=3 UseSuperWord=true` |
-| arm3unbound | `ubuntu-24.04-arm` | aarch64 nproc=4 | `PartialInlineSize=16 MaxVectorSize=16 UseSuperWord=true` |
-| arm3unbound | `ubuntu-24.04` | AMD EPYC 9V74 80-Core | `PartialInlineSize=0 MaxVectorSize=32 UseAVX=2 UseSuperWord=true` |
-
-The two x86 legs landed on different runner hardware with different vector flags — that is exactly why the
-read below stays in ratios. Sweep 5,8,13,30,50,100 (build) and 5,13,50,100 (unbound) · 1 shard ·
-`-f 3 -wi 3 x 500ms -i 8 x 500ms` · `-prof gc` on every leg.
-
-### arm3build — the fill legs
-
-ns/op at 1 decimal, `*` = error bar >= 5% of the score (directional). Full grids in
-`test-output/ci/r62/perf-matrix/matrix.md`.
+*Provenance: CI round 62, same legs as above. ns/op at 1 decimal, `*` = error bar ≥ 5% of the score (directional).*
 
 **populate** (build from nothing), arm64 / x86:
 
@@ -677,75 +478,42 @@ ns/op at 1 decimal, `*` = error bar >= 5% of the score (directional). Full grids
 | 50 | 826.0 / 651.9 | 297.3 / 244.2 | 272.5 / 222.9 | 273.2 / 259.9* | 275.7 / 234.1* |
 | 100 | 2175.9 / 1777.4 | 519.4 / 425.3 | 564.6* / 435.3 | 557.4* / 408.7 | 523.7 / 419.4 |
 
-### The pooling verdict — `cursor / refillHolderBare`, same capture so the host cancels
+### Presize — avoiding resize is the whole game
 
-Both cells on the SAME recycled holder: the beginBulk/endBulk window against the holder's own put loop.
-This is the number phase 10 has to beat, and it is the cleanest ratio in the corpus:
+Like every hashmap: presize past the final size and the fill is the only cost. Resize is the enemy in both worlds — `HashMap` rehashes every bucket into a new table; the holder's `grow()` copies both arrays (`hashes` and `data`) and doubles. The difference is where the cost lands: the map's resize is amortised into the put that triggers it, while the holder's growth copies hit the cold path as allocation — `populateHolderCold` pays **1712 B/op at n=100** for the growth copies where the cursor fill pays **0.005**, nothing. The recycled path (`resetThenFill`) never grows after its first fill and sits at ~0 B/op at every occupancy.
 
-| n | arm64 | x86 |
-| --: | --: | --: |
-| 5 | 0.50 | 0.48 |
-| 8 | 0.45 | 0.39 |
-| 13 | 0.38 | 0.38 |
-| 30 | 0.29 | 0.33 |
-| 50 | 0.24 | 0.27 |
-| 100 | 0.17 | 0.19 |
+So the guide's cells are presized by construction: the shape matrix presizes every target past `size` (no cell triggers a `grow()`), fnValues presizes to `occupancy`, and `growth.txt` prices `grow()` separately. The capacity cells — `presizeExact` / `presizeFloor16` / `lazyStart` / `constructEmpty` — price the initial-capacity question including the growth copies a lazy start pays; the bench's own rule is that the resize is the delta against `constructEmpty`. `presizedDirectFill` is the map control (a fresh map sized so it never rehashes, filled once). JDK 25 vs 27, same host: every n=13 and n=50 cell identical inside the bars — **the threshold is not a C2-version property**.
 
-**The window is 2.1-2.5x cheaper than the bare put loop at n=5, and 5-6x cheaper by n=100**, on both
-microarchitectures, same direction, same shape. The ratio falls with n because the bare loop's cost grows
-with the scan while the window's does not — the gap widens exactly where construction gets expensive.
+Two cautions:
 
-### The allocation half (`-prof gc`, identical on both runners)
+- **The mirror is unchecked.** `SizingBench.shippedCapacity()` hand-copies `ArgumentImpl`'s formula — `Math.max( 8, Integer.highestOneBit( sizeHint + 7 ) << 1 )` — and nothing checks the copy. If core's formula moves, the cell lies.
+- **`growth.txt` is smoke-grade.** `-f 4`, error bars up to ±370 on a 464 ns score at n=50. Read its deltas against `constructEmpty`, never its absolutes.
 
-B/op per op at n=100, the size where the verdict is decided:
+### Commands
 
-| cell | B/op at n=100 | note |
-| --- | --: | --- |
-| `populateHolderCursor` | **0.005** | the cursor fill allocates nothing |
-| `refillCursorSidecar*` / `refillFloorSidecarIL` | 0.006-0.008 | refills are free, as designed |
-| `refillHolderBare` | 0.025 | the bare put loop, still free |
-| `populateCursorSidecar` | 528 | one sidecar node per slot |
-| `populateHolderCold` | 1712 | the cold path's growth copies |
-| `populateFloorSidecarInterleaved` | 2264 | the interleaved floor arms allocate the most |
+```sh
+# the fnValues arms - single capture, three arms, default occupancy grid
+java -jar target/benchmarks.jar "SizingBench.fnValues" \
+	-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc \
+	-rf json -rff test-output/fnvalues-dedupe-fix.json \
+	> test-output/fnvalues-dedupe-fix.txt
 
-The sidecar's fill cost is structural: `CursorSidecar` pays 48 B/op per slot batch (48/80/144/272/528 at
-n=5..100, one allocation per 8 slots), `FloorSidecarInterleaved` 296 at n=5 rising to 2264. The cursor
-fill wins on time AND allocates nothing — that combination is what makes it the shipping candidate.
+# the construction gate
+java -jar target/benchmarks.jar "SizingBench.(putScan|putBlind|templateCopy|presize*)" \
+	-p occupancy=0,1,4,13,50 -f 2 -wi 3 -i 3 \
+	> test-output/phase6.txt
+```
 
-### arm3unbound — the INDEX_THRESHOLD read
+## footprint (support)
 
-The bind() never called, so `getArm()` takes its unbound branch: no EPOCH load, no acquireFence. Phase 9's
-census says the hot scopes are unbound, so the threshold decision has to come from here. arm64 / x86:
+**Measured by** `FootprintBench.holder` / `linked` / `regular` / `chm` / `wrapped` / `sidecar`. Bytes per struct — the number that gates defaulting small structs to `TYPE_KV`. Capture: `test-output/footprint.txt`.
 
-**scanHit**
+## What this does not answer
 
-| n | phase2Unbound | armLiveUnbound | armFloorUnbound |
-| --: | --: | --: | --: |
-| 5 | 5.8 / 6.7 | 6.0 / 7.3 | 6.1 / 7.3 |
-| 13 | 6.9 / 7.8 | 6.2 / 7.2 | 6.2 / 7.2 |
-| 50 | 12.3 / 13.1 | 6.4 / 7.6 | 6.4 / 7.6 |
-| 100 | 17.9 / 19.2 | 6.2 / 7.4 | 6.2 / 7.4 |
-
-**scanMiss**
-
-| n | phase2Unbound | armLiveUnbound | armFloorUnbound |
-| --: | --: | --: | --: |
-| 5 | 5.4 / 6.7 | 4.8 / 5.4 | 3.9 / 3.1 |
-| 13 | 8.1 / 9.4 | 5.0 / 5.0 | 5.0 / 5.0 |
-| 50 | 18.0 / 18.6 | 4.9 / 5.2 | 4.9 / 5.2 |
-| 100 | 26.1 / 28.4 | 4.9 / 5.3 | 4.9 / 5.3 |
-
-**The arm is flat in n and the scan is not.** phase2Unbound walks 5.8 -> 17.9 (arm64) on a hit; the arms
-hold 6.0-6.4. On a miss the scan walks 5.4 -> 26.1 while the arms sit at 4.8-5.0. The crossing is between
-n=5 and n=13 on every cell — which is what INDEX_THRESHOLD's lower bound has to sit under, and it reads the
-same on both microarchitectures with different vector flags. `armLive` and `armFloor` are a wash here; the
-floor's advantage is on the miss at n=5 (3.9/3.1 vs 4.8/5.4) and nowhere else.
-
-### What round 62 does not answer
-
-- **The threshold itself.** r62 measures the unbound read, not the `capacityFor` band decision. The
-  footprint gate (r62+ `gate=footprint`) carries the allocation half of that call.
-- **Published writes.** Every arm3build cell is single-threaded and unbound; `cursorILPub` rides in the
-  refill grid as the publishing control and moves nothing.
-- **Absolute quotability.** The ratios are the verdicts; the ns columns are shape only.
-
+- **CHM.** Not in the shape grid. Flat at ~9 ns on reads from the earlier captures — between the bare maps and the holder on a `get`, beaten by the unbound holder on a `put`. It needs its own column only if the backend gate is ever reopened.
+- **Order.** `arguments` is `TYPE_KV_LINKED`; nothing here measures declaration order end-to-end. That is `test/ScopeOrdering.cfc`.
+- **Growth.** Ruled out by construction in the matrix; priced by `growth.txt`.
+- **Conversion.** Once `convert()` fires the holder answers through a map, which the map columns already cover.
+- **`local`'s exact shape.** The matrix's column 4 is it, but `local` is also array-backed before the bind, so the unbound holder column is the closer model.
+- **A whole call shape.** Every cell here is one op per invocation on a freshly built structure. The production shape is dino / JFR.
+- **Absolute ns off a CI runner.** Runners move 10–20% between runs; the ratios are the verdicts, the ns columns are shape.
