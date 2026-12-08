@@ -15,6 +15,51 @@ Two rules for reading it:
 
 ## Unreleased — 2026-12-08
 
+### The gate could not read a JMH capture, so three rounds of measurements were thrown away
+
+`measured_rows()` in `ci/gate.sh` decided whether a capture grid was complete by matching
+`^(ShapeBench|PopulateBench|ScanBench|FootprintBench)\.<method> ` at the start of a line. JMH does not print that.
+It prints `Result "bench.ShapeBench.deleteChm":`, the score on the **next** line, and `size` in the
+`# Parameters:` block **above** it. The pattern therefore matched nothing, for every gate on every bench class, and
+`measured_rows()` returned `0` unconditionally.
+
+**What that cost, measured:** r66's six footprint legs and r68's four delete legs all failed with
+`measured 0 cell/size rows`, and every one of those captures was complete. r68's shard0 holds 18 result rows where
+the gate said 0; r66's footprint capture holds 16 where the gate said 0. **Ten legs of real data across two rounds
+were discarded on a validator bug**, and the data survived only because `perf.yml` sets `fail-fast: false` and
+uploads on failure. Anything between r66 and now that passed a grid check passed it blind.
+
+**Replaced with a state machine, not a regex.** `measured_pairs()` walks the three lines a JMH result occupies and
+emits `cell size`; `measured_rows()` counts it. Verified against the real artifacts: r68's four shards read
+18/18/18/9 and r66's footprint reads 16/16 — the exact numbers the old code called missing.
+
+**The failure path now names the problem instead of a number.**
+
+- A **pre-flight** runs before any fork: the jar must exist, and `java -jar $JAR -l` (0.2s) is checked against the
+  cell filter so a typo names itself rather than surfacing as a short grid seven minutes later.
+- A short grid lists each **`missing row: <cell> size=<n>`** rather than `measured 59, expected 63`.
+- **NUL padding** is the truncation test, not a progress percentage. A killed capture carries sparse holes — the
+  r68 file had 40,824 NUL bytes, 20% of its length — and a healthy 63-row `delete` run ends at 98.41%, so no
+  percentage threshold separates "dead `@Setup`" from "process killed". The two have different fixes; r68 and r70
+  are the two sides of that line.
+
+**Invalidates:** nothing measured. Every capture in `test-output/` predates this and is still valid *as data* —
+the bug was in reading them. **Invalidates the failure verdicts**, not the numbers: r66 footprint and r68 delete
+are re-readable from their artifacts with the fixed parser.
+
+### Cross-arch delete numbers, CI round 70
+
+The 0.77-1.35x recorded for `DeleteBench` is against the shipped unlink, measured on one Windows box with the delete
+index at 1/13/50 in a 5-50 slot scope. Round 70 prices the same delete against a plain `LinkedHashMap` **in the same
+capture**, on four CI hosts, at every size from 5 to 100: unbound **1.09-3.64x**, bound **1.27-6.45x**.
+Table and caveats in [RESULTS.md](RESULTS.md#cross-arch--jdk--ci-round-70).
+
+The two agree on direction and disagree on magnitude, and the disagreement is not resolved here. `DeleteBench`
+sweeps the delete *index* at a fixed size, which is the variable the shift model turns on; `ShapeBench` sweeps
+size with an index drawn from the key pool. They measure different slices of the same space. Neither supersedes
+the other, and neither is a shipping verdict on its own.
+
+
 ### `compactShifted` — the two shift bodies collapse into one
 
 The unbound `compact( Holder, int )` and `removeBound`'s synced inline shift were two copies of the same algorithm,

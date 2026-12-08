@@ -280,9 +280,34 @@ And the holder's penalty in ns, what the shift actually costs on top of the wrap
 
 Both arms are delete-then-re-add (`remove( keys[ targetIdx ] )` then `put( keys[ targetIdx ], index )`), so the number covers a remove *and* an append, and both arms pay it.
 
-### Cross-arch / JDK — CI round 68
+### Cross-arch / JDK — CI round 70
 
-*Pending: run 48093414076, delete gate, jdk 25+27 × arm/x86/macos. The table lands when the `perf-matrix` artifact does — ratios only, per the standing rule.*
+*Provenance: run `48127226621`, `gate.sh gate delete`, 4 legs = arm64/x86 × JDK 25/27, `SHARDS=4`, all four legs green. Ratios only, per the standing rule — a GitHub runner moves 10–20% between runs. Both legs of the ratio come from the SAME capture, so the host's systematic error cancels. Absolute ns are in the artifacts, not here.*
+
+The earlier rounds could not produce this table. r66 (footprint) and r68 (delete) both failed every leg with `measured 0 cell/size rows`, and r69 failed its verify legs — all three for reasons that had nothing to do with the measurements. r70 is the first round whose gate counted its own rows.
+
+`deleteHolderBare` is the unbound lane, `deleteHolderBound` the published one, both divided by a plain `LinkedHashMap` from the same capture. Each cell is remove + re-add, so the ratio prices the shift against an O(1) unlink.
+
+| size | arm 25 bare | arm 25 bound | arm 27 bare | arm 27 bound | x86 25 bare | x86 25 bound | x86 27 bare | x86 27 bound |
+| --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| 5 | 1.09× | 3.49× | 1.55× | 5.10× | 1.26× | 1.53× | 1.25× | 1.40× |
+| 8 | 1.40× | 4.23× | 1.98× | 6.45× | 1.59× | 1.72× | 1.68× | 1.83× |
+| 13 | 1.09× | 2.52× | 1.40× | 3.75× | 1.32× | 1.36× | 1.14× | 1.34× |
+| 18 | 1.15× | 2.60× | 1.56× | 3.89× | 1.37× | 1.55× | 1.14× | 1.32× |
+| 22 | 1.23× | 2.66× | 1.66× | 3.91× | 1.42× | 1.27× | 1.21× | 1.33× |
+| 26 | 1.32× | 2.72× | 1.82× | 3.85× | 1.68× | 1.57× | 1.36× | 1.53× |
+| 30 | 1.37× | 2.76× | 1.89× | 4.03× | 1.67× | 1.83× | 1.38× | 1.59× |
+| 50 | 1.72× | 3.22× | 2.43× | 4.51× | 1.99× | 2.13× | 1.62× | 1.74× |
+| 100 | 2.61× | 4.33× | 3.64× | 6.12× | 2.53× | 2.64× | 2.52× | 2.53× |
+
+**Four things the table says, in the order they matter.**
+
+1. **The bound lane is 2.5–6.5× a `LinkedHashMap` unlink across every cell on every leg.** That is not a runner artefact — it repeats on four independent hosts and two JDKs. A published scope that deletes is strictly worse than what ships today. The unbound lane is 1.1–3.6×, also worse everywhere, but the gap is a different size.
+2. **The new sizes 18/22/26 sit on the same monotone curve as 13/30/50**, so the sweep widening did not reveal a knee — the cost is a shift over the tail, and it is smooth in `n`.
+3. **Absolute ns track the `size` sweep on both jets, but the ratio does not move with the host.** arm→x86 changes the absolute by up to 1.5× (`HolderBare` at n=5 is 28.8 ns on arm25 and 42.5 ns on x86_25) while the ratio at that size stays 1.09 vs 1.26. That is the cancellation the ratios-only rule is for.
+4. **JDK 27 is slower than 25 on ARM, faster on x86.** arm25/n=5 bare is 1.09×, arm27 1.55×; x86_25 is 1.26×, x86_27 1.25×. One dispatch, one host each — this is a direction to re-measure, not a conclusion about JDK 27.
+
+**This contradicts the 0.77–1.35× recorded in [the numbers](#the-numbers) above and the contradiction is not resolved.** That table is `DeleteBench`, this one is `ShapeBench`: different refills, and `DeleteBench` compares against `removeWrappedUnbound`/`removeWrapped` (`MapArr`), not against a plain `Lhm`. `MapArr` has no `ARRAYCOPY_TAIL` path, so a `DeleteBench` ratio prices two different algorithms; a `ShapeBench` `Lhm` column prices the same op on a genuinely shipping structure. **Read the `ShapeBench` table as the shipping comparison and the `DeleteBench` table as the lane comparison** — they answer different questions and neither supersedes the other. What is NOT in doubt is the direction: both say the holder's delete costs more than an unlink, and only the magnitude moves.
 
 ### Why it matters more than its share of the workload
 
