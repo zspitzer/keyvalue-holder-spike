@@ -46,7 +46,9 @@ for GATE in $GATES; do
 
 	dir="$OUT/$GATE"; mkdir -p "$dir"
 	for SHARDS in 1 2 4 6; do
-		ARM=smoke SHARDS="$SHARDS" JAR=target/benchmarks.jar OUT="$dir" TAG=t \
+		# BENCH_LIST is handed over because `java` on PATH is the stub, and gate.sh's pre-flight would
+		# otherwise call `-l` through it, get nothing, and report every gate as matching no benchmarks.
+		ARM=smoke SHARDS="$SHARDS" JAR=target/benchmarks.jar OUT="$dir" TAG=t BENCH_LIST="$CELLS_LIST" \
 			PATH="$STUB:$PATH" bash ci/gate.sh smoke "$GATE" >/dev/null 2>&1
 		pats=()
 		while IFS= read -r line; do pats+=( "${line#PATTERN:}" ); done < <(grep -h '^PATTERN:' "$dir"/t-shard*.txt 2>/dev/null)

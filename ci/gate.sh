@@ -163,16 +163,24 @@ fi
 # benchmark without executing any, so a cell name that matches nothing is caught before a single fork. Without
 # this the first symptom is a capture with no rows (r51) or a grid that short-counts after seven minutes of JMH
 # (r68) - and neither names the typo. Fail early, and say which cell is wrong.
+#
+# BENCH_LIST lets a caller supply the listing instead of having gate.sh shell out for it. `ci/prove-sharding.sh`
+# stubs `java` to capture the filter each shard builds and never really runs JMH, so a gate.sh that insisted on
+# `java -l` would die under the stub and every shard would look unparseable - which is exactly what r69's verify
+# legs reported. The stub's caller already holds the real listing, so it passes it in.
 [ -r "$JAR" ] || { echo "::error::no benchmarks jar at $JAR - build it first (mvn package)" >&2; exit 1; }
 
-BENCH_LIST=$( mktemp )
-trap 'rm -f "$BENCH_LIST"' EXIT
-if ! java -jar "$JAR" -l > "$BENCH_LIST" 2>&1; then
-	echo "::error::$JAR -l failed - the jar is built but not loadable" >&2
-	sed -n '1,10p' "$BENCH_LIST" >&2
-	exit 1
+if [ -n "${BENCH_LIST:-}" ] && [ -s "$BENCH_LIST" ]; then
+	: # caller supplied it and owns its cleanup
+else
+	BENCH_LIST=$( mktemp )
+	trap 'rm -f "$BENCH_LIST"' EXIT
+	if ! java -jar "$JAR" -l > "$BENCH_LIST" 2>&1; then
+		echo "::error::$JAR -l failed - the jar is built but not loadable" >&2
+		sed -n '1,10p' "$BENCH_LIST" >&2
+		exit 1
+	fi
 fi
-
 # `-l` prints `bench.<Class>.<method>` lines, so each alternation member is tested exactly the way JMH's own filter
 # would before any fork happens. Report only the members that matched nothing - a whole-class dump buries the one
 # name that is wrong, which is the failure this replaces.
