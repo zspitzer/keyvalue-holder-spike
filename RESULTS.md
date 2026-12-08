@@ -363,6 +363,31 @@ The controls moved by the same amount as the real arms. Under 1 ns at n≤50, ne
 2. **Order of landing is the trap.** Hygiene lift first (hit-path `dropIndex`, `compact` without `n`), then the collapse against the lifted shape, then port the collapsed body back and make `resolveValuesSlow`'s copy read from it. Collapse first and you unify the *old* shape, and the lift has to re-split it.
 3. **The sidecar invariant travels with it** — hit-path drop only, `h.map != null` keeps its unconditional drop. See [the invariant](#the-sidecar-invariant).
 
+**Both rules executed 2026-12-08** — the port landed in core's working copy, built, and benched: §The port landed below.
+
+### The port landed — the lane is the lane
+
+*2026-12-08. The port above is done and benched: hygiene + collapse lifted from the spike into `lucee8/core`'s working copy (`KeyValueHolder.java`, branch `LDEV-7005-scopebind-option1`), built as `kvphase14-removecollapse` (sha `e2e1cb62`), run paired against `9-14-base-args` on dino — testlab `tests-args`, jdk25 `vt`, `--jfr soak-jit`, session `testlab-26-12-08_19-14-jfr`, preflight clean, all 200s.*
+
+**Smoke:** 9 of 9 indicative rps cells negative, mean **−12.3%**, worst `args-argcoll-second` −21.8%. Same shape as kvonly2's −19/20 — the collapse did not recover the birth site.
+
+**JFR round** — the six arm frames, frame-search; base and build are the pair, kvonly2 the earlier capture:
+
+| frame | base (sre) | kvonly2 | removecollapse |
+| --- | ---: | ---: | ---: |
+| compact / compactShifted | 41 | 2,100 | **2,746** |
+| removeBound | 4 | 904 | 649 |
+| remove | 0 | 718 | 168 |
+| resize / grow | 200 | 1,170 | 1,283 |
+| **total** | **245** | **4,892** | **4,846** |
+
+- `--by-caller 1`: **2,746 of 2,746 `compactShifted` samples, 100%, from `removeBound`** — `removeBound <- remove <- StructImpl.remove <- UDFImpl.resolveValues <- defineArguments <- fillArguments`. The drain's per-key removes never went away; the collapse gave the shift one body and the samples moved with it.
+- **Base pays 245 across all arms** — the untouched jar barely touches compaction. The lifecycle (birth site + drain) added ~4,600 samples base does not pay, 11% of the build's recording. That is the −12.3%, frame for frame.
+- `resize`/`grow` stays at 1,283 — the pour-side half, vanishes only with the pour fix.
+- Pair-diff corroboration: `compactShifted` picks up 10 new REINTERPRET/unstable_if deopts; allocs `KeyValueHolder$Holder` +226%, `long[]` +217%, `Object[]` +208%; GC pause −7% (fewer, bigger cycles — the smoke's signature).
+
+**Verdict:** the collapse is the refactor it claimed to be — one body, zero cost, lane unmoved. The lane is what **step 5 (design C, `resolveValuesFast`)** deletes: the walk, no removes, the lane quarantined into `resolveValuesSlow`. Spec: `kv-phase-14-remove-compact.md` (lucee-projects, `runtime/scope-pool/`) §Progress log, port entry. Reports beside the JFR: `<capture>/jfr/jdk25-vt-r1-{pair-diff,arm-frames,compactshifted-drill}.txt`.
+
 ### The tombstone alternative, and why the shift exists
 
 The shift is not an accident — it is what `TYPE_KV_LINKED` costs. `arguments` must iterate in declaration order, so the holder compacts live pairs instead of tombstoning, because `ArgumentImpl.getE(int)` indexes positionally. `ScanBench` carries the tombstone design (`deleteReinsertSidecar` / `deleteReinsertShuffled`) for the day that constraint is revisited; against `removePhase2` in the same capture (`test-output/r49-legC-deletes.txt`) it is the comparison to run.
