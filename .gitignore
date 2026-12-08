@@ -33,3 +33,6 @@ ci/local.env
 
 # jcstress writes its HTML report to ./results by default
 /results/
+
+# editor state, machine-local
+.vscode/
