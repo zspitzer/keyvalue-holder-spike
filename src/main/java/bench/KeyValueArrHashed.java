@@ -741,10 +741,13 @@ public final class KeyValueArrHashed {
 	public boolean remove( Key key ) {
 		// a delete changes the slot layout the blind window was opened against
 		putBlind = false;
-		// and the index too: `compact` shifts every index the sidecar holds, so it is dropped rather than fixed up.
-		// Dropping costs one store, and the next read falls back to the scan.
-		dropIndex( h );
-		if ( h.map != null ) return h.map.remove( key ) != null;
+		// the index is dropped only when there is something to drop it for: a shift invalidates every slot the
+		// sidecar holds, but a miss shifts nothing. The map branch indexes `hashes`/`data` that a map remove never
+		// touches, so it has to drop here - there is no arr shift to hang it off.
+		if ( h.map != null ) {
+			dropIndex( h );
+			return h.map.remove( key ) != null;
+		}
 		return removeBound( key, key.h64() );
 	}
 
@@ -757,7 +760,8 @@ public final class KeyValueArrHashed {
 			Object[] d = x.data;
 			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
-					compact( x, i, n );
+					dropIndex( x );
+					compact( x, i );
 					return true;
 				}
 			}
@@ -772,6 +776,7 @@ public final class KeyValueArrHashed {
 			Object[] d = x.data;
 			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
+					dropIndex( x );
 					int e = x.epoch;
 					// the odd epoch must be visible before the shift, as ArrayImpl.java:585-586
 					EPOCH.setOpaque( x, e + 1 );
@@ -806,10 +811,20 @@ public final class KeyValueArrHashed {
 		}
 	}
 
-	private void compact( Holder x, int index, int n ) {
+	/**
+	 * The unbound shift: the tail moves left over the hole and the vacated slot is published empty. Plain stores
+	 * throughout, because an unbound holder has no concurrent reader - publication is what {@code bind()} turns on.
+	 *
+	 * <p>The synced lane of {@link #removeBound} is this method's concurrency twin: same shift, same
+	 * {@code ARRAYCOPY_TAIL} gate, but with the odd/even {@code EPOCH} optilocks and {@code ELEMENT.setRelease} stores
+	 * that a reader outside the lock needs. It is deliberately written out rather than sharing this body, because a
+	 * {@code synced} branch inside the inner loop would cost the unbound path the check it never needs. <b>Change one,
+	 * change the other</b> - that duplication is where a future fix lands half.
+	 */
+	private void compact( Holder x, int index ) {
 		long[] hs = x.hashes;
 		Object[] d = x.data;
-		int last = n - 1;
+		int last = x.count - 1;
 		int tail = last - index;
 		if ( tail >= ARRAYCOPY_TAIL ) {
 			System.arraycopy( hs, index + 1, hs, index, tail );

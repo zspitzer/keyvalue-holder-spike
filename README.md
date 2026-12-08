@@ -225,6 +225,9 @@ ARM runs go on GitHub's `ubuntu-24.04-arm` and `ubuntu-24.04` runners, the same 
 
 ## Results
 
+**Which capture to trust:** [CHANGELOG.md](CHANGELOG.md) records what changed in the model and which captures each change invalidates. A capture is only valid for the tree that produced it — check there before quoting one.
+
+
 Nothing shipped-measured yet. (The construction cells were added 2026-11-28 — see the gate table below.) Partial smoke on the rewritten model (`smoke-jcs`, `-f 1 -fsm 1 -iters 5`, 2026-11-27): every arm 0% on forbidden outcomes except `ResetVsGet`, which showed `null` at 0.19-3.13% across all 14 forks. `IteratorPairVsDelete` failed pre-test with `NotSerializableException: bench.Key` — the reader stored a `Key` instance in `LL_Result`; it now records the key name, so pair atomicity is still unmeasured. A sanity run across all 11 arms returns RC=0 with no pre-test errors, so the suite is structurally sound.
 
 ### Iterator reuse (`iterator.txt`, 2026-11-27, `-f 2 -i 2`, Java 21)
