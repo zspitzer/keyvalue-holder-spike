@@ -191,11 +191,14 @@ jobs:
     # `needs` makes the whole run `failure` even though every job that did run passed - so a verify-only
     # dispatch went red with nothing actually wrong. Guarding the list here is what makes that dispatch green.
     #
-    # `needs.verify.result` is the AGGREGATE over the verify matrix: one cancelled leg - a mac runner
-    # that never got capacity - poisons it to 'cancelled' and skips perf BEFORE matrix expansion, which
-    # is how round 68 lost every leg to a single mac verify. Partial results matter: a cancelled leg is
-    # capacity noise, not a correctness signal, so it no longer gates the perf job. 'failure' still does.
-    if: ${{ needs.parity.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'cancelled') && inputs.gate != '[]' }}
+    # Why `always()` and not a `needs.verify.result` check: the aggregate over the verify matrix cannot be
+    # trusted. Round 68 proved it twice - mac/27 cancelled for capacity, five verifies green, and perf
+    # skipped BEFORE matrix expansion both times: first under `== 'success'`, then again with
+    # `|| == 'cancelled'` added, so the aggregate for [success x5, cancelled x1] is neither - the only
+    # value left that skips the job is 'failure'. Verify and warm stay in `needs` for ordering only.
+    # Parity still gates because its `outputs.os` feeds the matrix. Partial results matter more than a
+    # gated round.
+    if: ${{ always() && needs.parity.result == 'success' && inputs.gate != '[]' }}
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
