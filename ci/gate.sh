@@ -159,6 +159,44 @@ if [ "${OUT_COPY:-}" = 1 ]; then
 	exit 0
 fi
 
+# Pre-flight. Every check here is cheaper than the run it protects: `-l` starts one JVM for 0.2s and lists every
+# benchmark without executing any, so a cell name that matches nothing is caught before a single fork. Without
+# this the first symptom is a capture with no rows (r51) or a grid that short-counts after seven minutes of JMH
+# (r68) - and neither names the typo. Fail early, and say which cell is wrong.
+[ -r "$JAR" ] || { echo "::error::no benchmarks jar at $JAR - build it first (mvn package)" >&2; exit 1; }
+
+BENCH_LIST=$( mktemp )
+trap 'rm -f "$BENCH_LIST"' EXIT
+if ! java -jar "$JAR" -l > "$BENCH_LIST" 2>&1; then
+	echo "::error::$JAR -l failed - the jar is built but not loadable" >&2
+	sed -n '1,10p' "$BENCH_LIST" >&2
+	exit 1
+fi
+
+# `-l` prints `bench.<Class>.<method>` lines, so each alternation member is tested exactly the way JMH's own filter
+# would before any fork happens. Report only the members that matched nothing - a whole-class dump buries the one
+# name that is wrong, which is the failure this replaces.
+check_cells_exist() {
+	local missing=0 member
+	while IFS= read -r member; do
+		[ -n "$member" ] || continue
+		if ! grep -qE "^bench\..*${member}" "$BENCH_LIST"; then
+			echo "::error::no benchmark matches '$member' in $JAR" >&2
+			missing=1
+		fi
+	done < <( tr '(' '\n' <<<"${CELLS}" | tr '|' '\n' | tr -d ')$' | grep -v '^$' | tail -n +2 )
+	if [ "$missing" = 1 ]; then
+		echo "::error::cells=$CELLS" >&2
+		echo "::error::available $PREFIX_CLASS benchmarks:" >&2
+		grep -E "^bench\.${PREFIX_CLASS}\." "$BENCH_LIST" | sed 's/^bench\./::error::  /' >&2 || true
+		exit 1
+	fi
+}
+PREFIX_CLASS="${CELLS%%\\.*}"
+if ! grep -qE "^bench\.${CELLS}" "$BENCH_LIST"; then
+	check_cells_exist
+fi
+
 TAG="${TAG_SRC:-$GATE-$ARM}"
 CAPTURE="$OUT/$TAG.txt"
 {
@@ -325,16 +363,46 @@ expected_rows() {  # $1 = the regex a given java invocation actually ran
 	echo $(( want * SWEEP_N ))
 }
 
-# `measured_rows <file>` prints how many distinct (cell, size) result rows a capture holds. The size column is
-# found by position rather than assumed: a ScanBench row carries a `seed` between the name and the size, a
-# PopulateBench row does not, so `$3` is the size on one and `avgt` on the other. Take the token before `avgt`
-# in both cases. The name class includes digits because `removePhase2` is a real cell. Add a bench class here
-# when a gate points at it - the alternation is what decides a row exists, and `FootprintBench` rows were
-# invisible to it until r66 failed every footprint leg on a 0-row grid.
+# `measured_rows <file>` prints how many distinct (cell, size) result rows a capture holds. The text format does
+# not put a row on one line: `size` arrives in the `# Parameters:` block above a cell, the name arrives in
+# `Result "bench.<Class>.<method>":`, and the score lands on the line after it. So this is a state machine over
+# three lines, not a regex over one. Only primary results count - every primary is followed by its own
+# `Secondary result "...:gc.alloc.rate"` family, and those reuse the same name with a `:` suffix.
+#
+# The class alternation is what decides a row exists. Add a bench class here when a gate points at it:
+# `FootprintBench` and `ShapeBench` rows were invisible to it until r66/r68 failed legs on a 0-row grid.
+# `measured_pairs <file>` prints one `cell size` line per primary result row, sorted and deduped. This is the
+# single parser: `measured_rows` counts it, and the grid failure names the rows it is missing against the cell
+# list and sweep. `size` is taken from the `# Parameters:` block that precedes a cell, because the text format
+# prints it there - not on the result line, where an earlier version of this function looked in vain and so
+# counted zero rows for every gate on every bench class.
+measured_pairs() {
+	awk '
+		/^# Parameters: / {
+			if ( match( $0, /size = [0-9]+/ ) ) sz = substr( $0, RSTART+7, RLENGTH-7 )
+			next
+		}
+		/^Result "bench\./ {
+			name = $0
+			sub( /^Result "bench\./, "", name )
+			sub( /":$/, "", name )
+			got = 1
+			next
+		}
+		/^Secondary result / { got = 0; next }
+		/^[ \t]+[0-9.]+ / {
+			if ( got && name ~ /^(ShapeBench|PopulateBench|ScanBench|FootprintBench)\.[a-zA-Z0-9_]+$/ ) {
+				print name, sz
+				got = 0
+			}
+			next
+		}
+	' "$1" | grep -v ' $' | sort -u
+}
+
+# `measured_rows <file>` prints how many distinct (cell, size) rows the capture holds.
 measured_rows() {
-	awk '/^(PopulateBench|ScanBench|FootprintBench)\.[a-zA-Z0-9_]+ /{
-		for ( i=1; i<=NF; i++ ) if ( $i == "avgt" ) { print $1, $(i-1); break }
-	}' "$1" | sort -u | grep -c . || true
+	measured_pairs "$1" | grep -c . || true
 }
 
 if [ "$SHARDS" -gt 1 ]; then
@@ -367,8 +435,45 @@ else
 	fi
 fi
 if [ "$GRID_OK" = 0 ]; then
-	echo "::error::capture $CAPTURE is incomplete - RC=$RC does not cover a failed @Setup"
-	echo "::error::a short grid means a cell died in @Setup - grep for 'Exception' in the capture"
+	# Sharded failures are named per shard above; the whole-capture diagnosis only fits the single-capture path.
+	if [ "$SHARDS" -eq 1 ]; then
+		# The count says something is missing, not what. Every (cell, size) the sweep asked for should be a row in
+		# the capture; name the ones that are not, so a dead @Setup points at its own cell instead of leaving a
+		# short grid to decode.
+		PRESENT=$( measured_pairs "$CAPTURE" )
+		for cell in $( grep -E "^bench\.${CELLS}" "$BENCH_LIST" | sed 's/^bench\.//' ); do
+			for size in $( tr ',' ' ' <<<"$SWEEP" ); do
+				grep -qx "$cell $size" <<<"$PRESENT" || echo "::error::missing row: $cell size=$size"
+			done
+		done
+	fi
+	# Two different failures share "the capture is short": a cell died in @Setup (everything else ran), and the
+	# process was killed mid-run (the tail is gone). They have different fixes, so say which one it was.
+	#
+	# The reliable discriminator is NUL padding, not a progress percentage: this file system writes sparse holes
+	# on a crash, so a killed capture carries zero bytes where the log should be - the r68 `delete` capture held
+	# 40824 of them, 20% of the file. A progress threshold cannot separate the two, because that same killed run
+	# had reached 93.65%, which a healthy 63-row `delete` overshoots only to 98.41%.
+	if [ "$( tr -cd '\0' < "$CAPTURE" | wc -c )" -gt 0 ]; then
+		echo "::error::$CAPTURE contains NUL padding - the process was killed mid-write"
+		echo "::error::the rows it did finish are sound; the missing rows below never ran"
+		exit 1
+	fi
+	# No padding, so the write completed and JMH exited. Anything missing is a cell that failed, not a lost tail.
+	# Print how far the sweep got for context - a completed run stops just under 100, since the last marker
+	# names the final cell rather than following it.
+	PROGRESS=$( grep -a -o 'Run progress: [0-9.]*% complete' "$CAPTURE" 2>/dev/null | tail -1 | grep -o '[0-9.]*' | head -1 || true )
+	if [ -n "$PROGRESS" ]; then
+		echo "::error::the sweep reached $PROGRESS% - the missing rows are cells that failed, not a lost tail"
+	fi
+	# Extract the bench class from $CELLS (everything before the first backslash-dot) for diagnostics.
+	BENCH_CLASS="${CELLS%%\\.*}"
+	# Check if the bench class is recognised by measured_rows' awk pattern.
+	if [[ ! "$BENCH_CLASS" =~ ^(ShapeBench|PopulateBench|ScanBench|FootprintBench)$ ]]; then
+		echo "::error::BENCH CLASS MISMATCH: gate '$GATE' uses '$BENCH_CLASS' but measured_rows() only matches (ShapeBench|PopulateBench|ScanBench|FootprintBench)"
+		echo "::error::the grid check is blind to this bench class - add '$BENCH_CLASS' to the awk alternation in measured_rows()"
+	fi
+	echo "::error::capture $CAPTURE is incomplete - RC=$RC does not necessarily cover a failed @Setup"
 	exit 1
 fi
 echo "done. RC=$RC  $CAPTURE"
