@@ -190,7 +190,12 @@ jobs:
     # An empty `gate` list expands the matrix to zero jobs. GitHub calls that a skipped job, and a skipped
     # `needs` makes the whole run `failure` even though every job that did run passed - so a verify-only
     # dispatch went red with nothing actually wrong. Guarding the list here is what makes that dispatch green.
-    if: ${{ needs.parity.result == 'success' && needs.verify.result == 'success' && inputs.gate != '[]' }}
+    #
+    # `needs.verify.result` is the AGGREGATE over the verify matrix: one cancelled leg - a mac runner
+    # that never got capacity - poisons it to 'cancelled' and skips perf BEFORE matrix expansion, which
+    # is how round 68 lost every leg to a single mac verify. Partial results matter: a cancelled leg is
+    # capacity noise, not a correctness signal, so it no longer gates the perf job. 'failure' still does.
+    if: ${{ needs.parity.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'cancelled') && inputs.gate != '[]' }}
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
