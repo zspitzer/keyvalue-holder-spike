@@ -38,7 +38,11 @@ SWEEP="${SWEEP:-0,4,6,8,10,12,13,50}"
 # The *_Shipped cells size to ArgumentImpl.java:95's rule, not to the pair count, and are the
 # baselines the spec should have been quoting all along. emptyArgScope* is the zero-parameter call
 # (getZac), which pays the 8-slot floor on a pool miss and nothing on a pool hit.
-CELLS='SizingBench.(putScan|putBlind|templateCopy|templateCopyWithBuild|presizeExact|presizedDirectFill|presizeShipped|putBlindShipped|presizedDirectFillShipped|emptyArgScopeShipped|emptyArgScopeLazy)$'
+#
+# fnValues* is the commitReverse threshold - the dedupe fix's three arms (scan/blind/reverse).
+# Carried so a grid dispatch has the crossover in the artifact. thresholds.awk does not report
+# them yet; the raw grid.txt carries the ratios.
+CELLS='SizingBench.(putScan|putBlind|templateCopy|templateCopyWithBuild|presizeExact|presizedDirectFill|presizeShipped|putBlindShipped|presizedDirectFillShipped|emptyArgScopeShipped|emptyArgScopeLazy|fnValuesScan|fnValuesBlind|fnValuesReverse)$'
 # Extra JVM flags for the measurement fork. The SuperWord A/B uses JVM_FLAGS="-XX:-UseSuperWord".
 JVM_FLAGS="${JVM_FLAGS:-}"
 

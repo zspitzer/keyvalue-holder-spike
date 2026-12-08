@@ -266,9 +266,16 @@ That is how the delete lane stayed invisible. Use this instead of scanning heade
 
 ## DELETE: the one op where the holder loses
 
-**Status: measured, but thin — read the caveats before quoting.** The four tables above make the holder look like a win
-across the board. It is not. Delete is the op the design makes *worse* than what ships today, and this section exists
-because that fact was not in this file, so it was not in anyone's head when it mattered.
+**Status: measured in two lanes — read which one before quoting.** The four tables above make the holder look like a win
+across the board. Delete is the op where that stops being true, and this section exists because that fact was not in this
+file, so it was not in anyone's head when it mattered.
+
+**The lane matters more than the headline.** Every number in the older tables below called `bind()` in its refill, so it
+measured the **synced** lane — epoch + `setRelease` fences on top of the shift. The drain (`UDFImpl.resolveValues`) runs
+the **unbound** lane, which pays no fences: that is **~16 ns cheaper per delete, flat across all 12 cells**. Against the
+shipped `LinkedHashMap` unlink the unbound holder is **0.77–1.35×** — it *wins* in 7 of 12 cells, and only loses when
+the delete index sits in the head of a wide scope. The bound-lane tables below are still correct **as bound**, which is
+the published-scope question, not the drain's.
 
 `DeleteBench` was written for this and says so in its own header: *"the cost the design adds that today does not have:
 compaction on delete."* Today's bound scope deletes from a wrapped `LinkedHashMap`, which unlinks in O(1) and shifts
@@ -449,9 +456,41 @@ Before the change every lane read `no`; after it, the third row is `yes`. That m
 Indistinguishable from zero, no systematic direction. The `removeWrapped` control sat flat at 41–44 ns across both runs, so the
 host was stable; per-cell deltas ran −0.12 to +0.05.
 
-**This is not a delete speedup.** The shift is still O(n) per remove and `DeleteBench` still shows the holder 1.2–1.9× slower
-than a wrapped map. What changed is that a *miss* — which shifts nothing — no longer destroys an index it had no reason to
-touch. Two independent costs; one fixed.
+**This is not a delete speedup.** The shift is still O(n) per remove and, against the shipped unlink, an
+**unbound** holder is 0.77–1.35× a wrapped map depending on `n` and index (the 1.2–1.9× figure was the **bound** lane,
+which the drain never runs). What changed is that a *miss* — which shifts nothing — no longer destroys an index it had no
+reason to touch. Two independent costs; one fixed.
+
+### The collapse: `compactShifted` — one body, measured free
+
+The hygiene section above documented the synced twin with *change one, change the other*. That convention had already
+failed once (the spike got the fix, `lucee8/core` did not), so the two bodies were collapsed into one:
+
+```java
+private void compactShifted( Holder x, int index, boolean synced )
+```
+
+The `synced` flag controls the epoch/fence/release-store bookkeeping; the shared body — `ARRAYCOPY_TAIL` gate, both
+`arraycopy` calls, the scalar fallback, the `hs[last] = 0L` clear — exists once. Both call sites in `removeBound`
+pass the constant, so the JIT folds the branch per site.
+
+**Measured:** `test-output/delete-grid-collapsed.{json,txt}`, same parameters as the baseline (`-f 3 -wi 3 -i 3
+-w 500ms -r 500ms`), 4 arms × 12 cells:
+
+| arm | mean delta | verdict |
+| --- | ---: | --- |
+| `removeUnbound` | +0.3 ns | noise — mean \|σ\| = 1.5 |
+| `removeBound` | +1.3 ns | all within 1σ combined error |
+| `removeWrappedUnbound` (control) | +1.6 ns | not touched — harness noise |
+| `removeWrapped` (control) | +1.1 ns | same |
+
+The controls moved by the same amount as the real arms. The branch is under 1 ns at n≤50, next to a 50-slot
+`arraycopy`. One body, source of truth, zero cost.
+
+`delete-grid-collapsed.json` supersedes `delete-grid-unbound-v2.json` as the current baseline.
+
+Compare script: `test-output/compare-collapse.py`.
+
 ### Commands
 
 ```sh
@@ -463,6 +502,12 @@ java -jar target/benchmarks.jar -prof gc -rf json -rff test-output/delete-grid.j
 	-p "size=5,13,30,50" -p "index=1,13,50" \
 	-f 3 -wi 3 -i 3 -w 500ms -r 500ms \
 	> test-output/delete-grid.txt
+
+# the unbound lane — RUN 2026-12-08, capture delete-grid-unbound-v2. Same command; DeleteBench now carries four arms
+# (removeUnbound / removeBound / removeWrapped / removeWrappedUnbound), so "DeleteBench\." picks them all up.
+# The FIRST run of this (delete-grid-unbound.json) is CONTAMINATED: a shared @Setup(Level.Invocation) built all four
+# structures, so every cell reported gc.alloc.rate.norm = 8280 B/op and -prof gc discriminated nothing. DeleteBench
+# now uses one @Group per arm; allocation is per-arm (368 / 368 / 1056 / 176). Do not quote the first run.
 
 # the phase-2 remove against the tombstone design, leg C
 java -jar target/benchmarks.jar "ScanBench.(removePhase2|deleteReinsertShuffled)" \
@@ -481,32 +526,66 @@ revisited; against `removePhase2` in the same capture (`test-output/r49-legC-del
 
 ## fnValues: the `toFunctionValues` fill, scan vs blind vs reverse
 
-**Status: measured. `test-output/fnvalues-final.txt` (occupancy 13–500) and `test-output/fnvalues-small.txt`
-(occupancy 1–10), 2026-12-07.** Three arms model the three ways `Caster.toFunctionValues` could pour a named-arg
-array into a fresh holder: the shipped per-slot `put()` with its O(n²) duplicate scan, a blind append (no dedupe,
-the floor), and blind append + one O(n) `dedupeLastWins()` reverse sweep (the `commitReverse()` candidate).
-All-distinct keys throughout; a duplicate population moves the reverse arm's compaction but not the shape of the
-crossing.
+**Status: measured twice — the 2026-12-07 capture is the broken baseline, the 2026-12-08 single capture is the
+current word.** Three arms model the three ways `Caster.toFunctionValues` could pour a named-arg array into a fresh
+holder: the shipped per-slot `put()` with its O(n²) duplicate scan, a blind append (no dedupe, the floor), and blind
+append + one `dedupeLastWins()` reverse sweep (the `commitReverse()` candidate). All-distinct keys throughout; a
+duplicate population moves the reverse arm's compaction but not the shape of the crossing.
+
+**The first capture's reverse column lied.** The dedupe it ran was the backwards-packing loop whose inner scan
+checked `[w+1, n)` - dead, uncompacted territory - so on all-distinct keys `w` never moved and every comparison hit
+an empty range: the reverse arm measured blind + ~5 ns of overhead, the dedupe itself ~0 ns. The fixed dedupe
+(forward mask scan + batch compaction, then re-written to the struct's overwrite semantics - earliest slot, last
+value - and proven 11/11 against the LinkedHashMap reference through a `putBlind` fill) does the real O(n²) scan,
+and the crossing it was supposed to produce never appears.
 
 ### Capture provenance
 
 | | |
 | --- | --- |
-| files | `test-output/fnvalues-final.txt`, `test-output/fnvalues-small.txt` |
+| files | `test-output/fnvalues-dedupe-fix.txt` (2026-12-08, current); `fnvalues-final.txt` + `fnvalues-small.txt` (2026-12-07, broken baseline) |
 | class | `bench.SizingBench` — `fnValuesScan`, `fnValuesBlind`, `fnValuesReverse` |
 | host | Windows 11 10.0, amd64, **8 cpus** |
-| jdk | 25.0.5.1+2-LTS (Temurin) |
-| flags (large n) | `-f 2 -wi 3 -i 3 -w 500ms -r 500ms` |
-| flags (small n) | `-f 2 -wi 5 -i 5 -w 1s -r 1s` |
-| sweep | `-p occupancy=1,2,3,5,8,10,13,25,50,100,200,300,500` |
+| jdk | 25.0.5.1+2-LTS (Temurin) — the same JDK as the broken capture |
+| flags | `-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc` (current); `-f 2 -wi 3 -i 3 -w 500ms -r 500ms` and `-f 2 -wi 5 -i 5 -w 1s -r 1s` (old) |
+| sweep | default occupancy grid `0,1,3,8,13,15,50` (current); `1,2,3,5,8,10,13,25,50,100,200,300,500` (old) |
 
 The holder is presized to `occupancy` so no cell triggers a `grow()`. The fill writes a boxed `Integer` per slot as
 the cheapest stand-in for a `FunctionValueImpl` name+value pair. All three arms pay the same construction and the same
 presize; the only difference is the fill's duplicate handling.
 
-### The table
+### The table — single capture, 2026-12-08
 
 ns/op, average time. Bold is the fastest in the row.
+
+| n | scan (shipped) | blind (floor) | reverse (fixed dedupe) | rev−scan | winner |
+| --: | --: | --: | --: | --: | :--- |
+| 0 | **7.19** ± 0.20 | 7.64 ± 0.49 | 7.96 ± 0.13 | +0.77 | scan |
+| 1 | **12.97** ± 0.05 | 13.16 ± 0.26 | 13.75 ± 0.29 | +0.78 | scan |
+| 3 | 26.17 ± 0.13 | **24.69** ± 0.61 | 28.07 ± 0.45 | +1.90 | blind |
+| 8 | 62.61 ± 0.21 | **52.87** ± 0.85 | 63.06 ± 0.98 | +0.46 | blind |
+| 13 | 100.79 ± 7.51 | **80.45** ± 0.57 | 101.36 ± 2.66 | +0.57 | blind |
+| 15 | 112.08 ± 1.53 | **91.55** ± 1.58 | 117.36 ± 1.82 | +5.28 | blind |
+| 50 | 412.89 ± 5.81 | **291.11** ± 4.15 | 484.42 ± 11.71 | +71.53 | blind |
+
+### What it says
+
+**1. Reverse never crosses scan.** It ties at n=8/13 (gaps of 0.46/0.57 ns, inside the error bars - at 13 the scan
+cell's own ±7.51 is wider than the gap), then loses: +5.28 ns at 15, +71.53 ns (17%) at 50. The old table's
+"reverse wins from n≥8" was the broken dedupe's empty-range scan, not the dedupe's cost.
+
+**2. The O(n²) mask build is the whole cost.** All-distinct is both the common case and dedupe's worst case: every
+live slot pays a full forward scan and finds nothing. The `dropped == 0` fast exit saves the compaction but not the
+scan - at n=50 that is 1225 hash compares for a result of zero.
+
+**3. Blind stays the floor.** 29% under scan at n=50 (291 vs 413 ns), with reverse tracking 1.66× blind there. The
+reverse arm's remaining argument is a duplicate-heavy fill, where the compaction removes work for later slots - a
+population the bench grid does not produce and no call site has shown yet.
+
+### The broken baseline (2026-12-07)
+
+Kept because it is the evidence of how the artifact hid. The reverse column was measured with the broken dedupe;
+the scan and blind columns do not call dedupe and stand.
 
 | n | scan (shipped) | blind (floor) | reverse (`commitReverse`) | rev−scan | winner |
 | --: | --: | --: | --: | --: | :--- |
@@ -524,44 +603,25 @@ ns/op, average time. Bold is the fastest in the row.
 | 300 | 5195.27 ± 70.20 | **1881.56** ± 49.97 | 1987.45 ± 8.21 | −3207.82 | **reverse** |
 | 500 | 12454.46 ± 392.69 | **3102.51** ± 43.68 | 3331.58 ± 11.60 | −9122.89 | **reverse** |
 
-### What it says
-
-**1. The threshold is n≈6–7.** Scan wins at n≤5, reverse wins at n≥8. The crossing sits between: at n=5 the gap is
-+1.52 ns (scan barely ahead), by n=8 reverse is 2.84 ns ahead. The dedupe pass's fixed setup (~5 ns at n=1) is
-amortised by n=6–7 against the scan's growing quadratic penalty.
-
-**2. The scan is O(n²), the reverse is O(n).** The shipped per-slot `put()` does a linear duplicate compare against
-every existing slot, so total cost is n×n/2 compares. The reverse arm is O(n) blind append + O(n) dedupe = O(n).
-The dedupe pass itself costs a flat **0.42 ns/slot** — noise compared to the scan's quadratic penalty.
-
-**3. The margin only grows.** By n=50 reverse is 23% faster, by n=200 it's 54%, by n=500 it's 73%. The scan's
-quadratic term (`0.0369·n²` ns from the least-squares fit) swamps the reverse arm's linear dedupe cost at every
-n above the threshold.
-
-**4. Reverse tracks blind closely.** The `rev/blind` ratio is 1.41× at n=1 (dedupe dominates) and drops to 1.07×
-by n=500 (dedupe amortised). The gap between blind and reverse is the dedupe pass's price, and it is small.
-
-**5. The fit.** Least-squares on the measured data:
-
-```
-scan:    0.62 + 6.445·n + 0.0369·n²  ns
-blind:  -18.26 + 6.248·n             ns
-reverse: -12.98 + 6.672·n            ns
-```
-
-The quadratic coefficient on scan is the duplicate-compare term. The 0.42 ns/slot difference between blind and
-reverse slopes is the dedupe pass. The model predicts the crossing at n≈6, consistent with the measured floor.
+The old read - threshold n≈6–7, "the margin only grows" (23% at n=50, 73% at n=500), the fit
+`reverse: -12.98 + 6.672·n` - was built entirely on the ~0 ns dedupe. The fixed dedupe is O(n²) on the mask build,
+the same shape as the shipped `putHolder` duplicate scan, so the reverse arm was never O(n) in the first place.
 
 ### Commands
 
 ```sh
-# large-n ladder
+# current - single capture, three arms, default occupancy grid
+java -jar target/benchmarks.jar "SizingBench.fnValues" \
+	-f 3 -wi 3 -i 3 -w 500ms -r 500ms -prof gc \
+	-rf json -rff test-output/fnvalues-dedupe-fix.json \
+	> test-output/fnvalues-dedupe-fix.txt
+
+# broken baseline - large-n ladder + small-n floor (2026-12-07)
 java -jar target/benchmarks.jar "SizingBench.fnValues" \
 	-p occupancy=13,25,50,100,200,300,500 \
 	-f 2 -wi 3 -i 3 -w 500ms -r 500ms \
 	> test-output/fnvalues-final.txt
 
-# small-n floor
 java -jar target/benchmarks.jar "SizingBench.fnValues" \
 	-p occupancy=1,2,3,5,8,10 \
 	-f 2 -wi 5 -i 5 -w 1s -r 1s \

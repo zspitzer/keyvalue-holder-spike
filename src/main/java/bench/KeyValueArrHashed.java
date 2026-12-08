@@ -761,7 +761,7 @@ public final class KeyValueArrHashed {
 			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
 					dropIndex( x );
-					compact( x, i );
+					compactShifted( x, i, false );
 					return true;
 				}
 			}
@@ -777,29 +777,7 @@ public final class KeyValueArrHashed {
 			for ( int i = 0; i < n; i++ ) {
 				if ( hs[i] == targetHash && key.equals( d[i * 2] ) ) {
 					dropIndex( x );
-					int e = x.epoch;
-					// the odd epoch must be visible before the shift, as ArrayImpl.java:585-586
-					EPOCH.setOpaque( x, e + 1 );
-					VarHandle.storeStoreFence();
-					int last = n - 1;
-					int tail = last - i;
-					if ( tail >= ARRAYCOPY_TAIL ) {
-						System.arraycopy( hs, i + 1, hs, i, tail );
-						System.arraycopy( d, ( i + 1 ) * 2, d, i * 2, tail * 2 );
-					} else {
-						for ( int j = i; j < last; j++ ) {
-							hs[j] = hs[j + 1];
-							ELEMENT.setRelease( d, j * 2, d[j * 2 + 2] );
-							ELEMENT.setRelease( d, j * 2 + 1, d[j * 2 + 3] );
-						}
-					}
-					// null the vacated slots before publishing the even epoch, or a deleted value is
-					// retained in data[] until a future append overwrites it
-					hs[last] = 0L;
-					ELEMENT.setRelease( d, last * 2, null );
-					ELEMENT.setRelease( d, last * 2 + 1, null );
-					COUNT.setRelease( x, last );
-					EPOCH.setRelease( x, e + 2 );
+					compactShifted( x, i, true );
 					return true;
 				}
 			}
@@ -812,34 +790,55 @@ public final class KeyValueArrHashed {
 	}
 
 	/**
-	 * The unbound shift: the tail moves left over the hole and the vacated slot is published empty. Plain stores
-	 * throughout, because an unbound holder has no concurrent reader - publication is what {@code bind()} turns on.
+	 * The order-preserving left shift over the hole at {@code index}: moves the tail left and publishes the
+	 * vacated slot empty, gated on {@link #ARRAYCOPY_TAIL}. One body for both lanes — {@code synced} wraps
+	 * the shared shift in the epoch/fence/release-store bookkeeping a published holder needs. The two call
+	 * sites in {@link #removeBound} pass the constant; the JIT can fold the branch at each call site.
 	 *
-	 * <p>The synced lane of {@link #removeBound} is this method's concurrency twin: same shift, same
-	 * {@code ARRAYCOPY_TAIL} gate, but with the odd/even {@code EPOCH} optilocks and {@code ELEMENT.setRelease} stores
-	 * that a reader outside the lock needs. It is deliberately written out rather than sharing this body, because a
-	 * {@code synced} branch inside the inner loop would cost the unbound path the check it never needs. <b>Change one,
-	 * change the other</b> - that duplication is where a future fix lands half.
+	 * <p>{@code synced = true} — a published holder: odd {@code EPOCH} + {@code storeStoreFence} before
+	 * the shift, {@code ELEMENT.setRelease} in the loop, {@code COUNT.setRelease} + even {@code EPOCH}
+	 * after the tail zeroing. {@code synced = false} — plain stores throughout; an unbound holder has no
+	 * concurrent reader.
 	 */
-	private void compact( Holder x, int index ) {
+	private void compactShifted( Holder x, int index, boolean synced ) {
 		long[] hs = x.hashes;
 		Object[] d = x.data;
 		int last = x.count - 1;
 		int tail = last - index;
+		int e = 0;
+		if ( synced ) {
+			e = x.epoch;
+			// the odd epoch must be visible before the shift, as ArrayImpl.java:585-586
+			EPOCH.setOpaque( x, e + 1 );
+			VarHandle.storeStoreFence();
+		}
 		if ( tail >= ARRAYCOPY_TAIL ) {
 			System.arraycopy( hs, index + 1, hs, index, tail );
 			System.arraycopy( d, ( index + 1 ) * 2, d, index * 2, tail * 2 );
 		} else {
 			for ( int j = index; j < last; j++ ) {
 				hs[j] = hs[j + 1];
-				d[j * 2] = d[j * 2 + 2];
-				d[j * 2 + 1] = d[j * 2 + 3];
+				if ( synced ) {
+					ELEMENT.setRelease( d, j * 2, d[j * 2 + 2] );
+					ELEMENT.setRelease( d, j * 2 + 1, d[j * 2 + 3] );
+				} else {
+					d[j * 2] = d[j * 2 + 2];
+					d[j * 2 + 1] = d[j * 2 + 3];
+				}
 			}
 		}
+		// null the vacated slots before publishing, or a deleted value is retained until a future append
 		hs[last] = 0L;
-		d[last * 2] = null;
-		d[last * 2 + 1] = null;
-		x.count = last;
+		if ( synced ) {
+			ELEMENT.setRelease( d, last * 2, null );
+			ELEMENT.setRelease( d, last * 2 + 1, null );
+			COUNT.setRelease( x, last );
+			EPOCH.setRelease( x, e + 2 );
+		} else {
+			d[last * 2] = null;
+			d[last * 2 + 1] = null;
+			x.count = last;
+		}
 	}
 	// SPIKE ONLY - harness construction, so a cell can start from the shape a call site really produces
 
@@ -1533,33 +1532,75 @@ long[] templateHashes() {
 	}
 
 	/**
-	 * SPIKE ONLY - the commitReverse() candidate: fill blind, then keep the last occurrence of each key and
-	 * drop the earlier ones, in place with the holder's compaction discipline (shift live pairs left, shrink
-	 * count). The reverse scan is O(n) compares with no early exit, the same shape the putHolder duplicate
-	 * scan pays per slot today - the question the cells ask is only which side of the break-even it lands on.
+	 * SPIKE ONLY - the commitReverse() candidate: the cleanup half of a blind fill. putBlind appends every
+	 * pair without a duplicate scan; this makes the holder look like the fill had gone through putHolder's
+	 * scan instead - the EARLIEST occurrence of a duplicate group survives at its own slot and takes the
+	 * LAST value, every later occurrence dies, then one batch compaction shifts survivors left. That is the
+	 * struct's overwrite semantics, which is the contract: dedupe only ever runs after a blind fill, and its
+	 * job is to reproduce what the scan would have produced. Nulling future slots means pass 1 needs a
+	 * dead-check the last-position scheme did not.
 	 *
 	 * @return the number of entries dropped
 	 */
 	int dedupeLastWins() {
 		Holder x = h;
 		int n = x.count;
+		if ( n <= 1 ) return 0;
 		long[] hs = x.hashes;
 		Object[] d = x.data;
-		int w = n;
-		for ( int i = n - 1; i >= 0; i-- ) {
-			boolean dup = false;
-			for ( int j = i + 1; j < w; j++ ) {
-				if ( hs[j] == hs[i] && d[j * 2].equals( d[i * 2] ) ) {
-					dup = true;
-					break;
+		int dropped = 0;
+
+		// Pass 1: forward scan. Slot i takes the value of its last equal later slot and nulls every later
+		// occurrence - confirmations walk ascending, so the last confirmation's value is the one that
+		// lands. A slot an earlier step nulled reads dead and is skipped.
+		for ( int i = 0; i < n; i++ ) {
+			long hi = hs[ i ];
+			if ( hi == 0L ) continue;
+			Object ki = d[ i * 2 ];
+			// Mask-compare against [i+1, min(i+65, n)) - C2 SuperWord vectorizable
+			int limit = Math.min( i + 65, n );
+			int len = limit - ( i + 1 );
+			long mask = 0L;
+			for ( int b = 0; b < len; b++ ) {
+				mask |= ( hs[ i + 1 + b ] == hi ) ? ( 1L << b ) : 0L;
+			}
+			while ( mask != 0L ) {
+				int j = i + 1 + Long.numberOfTrailingZeros( mask );
+				if ( ki.equals( d[ j * 2 ] ) ) {
+					d[ i * 2 + 1 ] = d[ j * 2 + 1 ];
+					hs[ j ] = 0L;
+					d[ j * 2 ] = null;
+					d[ j * 2 + 1 ] = null;
+					dropped++;
+				}
+				mask &= mask - 1L;
+			}
+			// Tail beyond 64 lookahead slots (dead at n <= 50, kept for correctness)
+			if ( limit < n ) {
+				for ( int j = limit; j < n; j++ ) {
+					if ( hs[ j ] == hi && ki.equals( d[ j * 2 ] ) ) {
+						d[ i * 2 + 1 ] = d[ j * 2 + 1 ];
+						hs[ j ] = 0L;
+						d[ j * 2 ] = null;
+						d[ j * 2 + 1 ] = null;
+						dropped++;
+					}
 				}
 			}
-			if ( dup ) continue;
-			w--;
-			if ( w != i ) {
-				hs[ w ] = hs[ i ];
-				d[ w * 2 ] = d[ i * 2 ];
-				d[ w * 2 + 1 ] = d[ i * 2 + 1 ];
+		}
+
+		if ( dropped == 0 ) return 0;
+
+		// Pass 2: single left-compaction pass over zeroed slots
+		int w = 0;
+		for ( int i = 0; i < n; i++ ) {
+			if ( hs[ i ] != 0L ) {
+				if ( w != i ) {
+					hs[ w ] = hs[ i ];
+					d[ w * 2 ] = d[ i * 2 ];
+					d[ w * 2 + 1 ] = d[ i * 2 + 1 ];
+				}
+				w++;
 			}
 		}
 		for ( int i = w; i < n; i++ ) {
@@ -1568,7 +1609,7 @@ long[] templateHashes() {
 			d[ i * 2 + 1 ] = null;
 		}
 		x.count = w;
-		return n - w;
+		return dropped;
 	}
 
 }

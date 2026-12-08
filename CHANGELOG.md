@@ -15,6 +15,62 @@ Two rules for reading it:
 
 ## Unreleased — 2026-12-08
 
+### `compactShifted` — the two shift bodies collapse into one
+
+The unbound `compact( Holder, int )` and `removeBound`'s synced inline shift were two copies of the same algorithm,
+kept in step by a javadoc convention that had already failed once (the spike got the hygiene, `lucee8/core` did not).
+
+Collapsed into one `compactShifted( Holder, int, boolean )`. The `synced` flag controls the epoch/fence/release-store
+bookkeeping; the shared body — `ARRAYCOPY_TAIL` gate, both `arraycopy` calls, the scalar fallback, the tail clear —
+exists once. Both call sites in `removeBound` pass the constant, so the JIT folds the branch per site.
+
+**Measured: the branch costs nothing.** `DeleteBench` grid, `-f 3 -wi 3 -i 3 -w 500ms -r 500ms`, 4 arms × 12 cells,
+baseline `delete-grid-unbound-v2.json` vs collapsed `delete-grid-collapsed.json`:
+
+| arm | mean delta | verdict |
+| --- | ---: | --- |
+| `removeUnbound` | +0.3 ns | noise — mean \|σ\| = 1.5, no cell clears 2σ consistently |
+| `removeBound` | +1.3 ns | all within 1σ combined error |
+| `removeWrappedUnbound` (control) | +1.6 ns | not touched by the collapse — harness noise |
+| `removeWrapped` (control) | +1.1 ns | same |
+
+The controls moved by about the same amount as the real arms. The spec's option 3 (accept the branch) wins:
+under 1 ns at n≤50, next to a 50-slot `arraycopy`.
+
+**Invalidates:** `delete-grid-collapsed.json` supersedes `delete-grid-unbound-v2.json` as the current baseline.
+Capture: `test-output/delete-grid-collapsed.{json,txt}`.
+
+
+### `DeleteBench`: an unbound arm, and one `@Group` per arm
+
+Every cell this bench ever measured called `bind()` in its refill, so the whole delete grid priced the **synced** lane —
+the epoch-fenced inline twin in `removeBound`. That is not the lane the drain runs. `UDFImpl.resolveValues` deletes from
+a `values` struct that is born transient and never published, i.e. the plain-store `compact` path, which was **9.9% of the
+kvonly2 args recording** and had no benchmark at all.
+
+Two arms added: `removeUnbound` (holder filled, never bound) and `removeWrappedUnbound` (the array shape, also never bound).
+
+**The setup was rebuilt because the first version's numbers were unusable.** One shared `@Setup( Level.Invocation )` built
+all four structures, so every cell in every arm reported `gc.alloc.rate.norm` = **8280 B/op** — the measured region
+allocated all four whatever the arm was. There is now one `@Group` per arm, so allocation is per-arm and distinct:
+bound 368, unbound 368, wrapped 1056, wrappedUnbound 176 B/op. That `wrapped` allocates 6× `wrappedUnbound` is `bind()`'s
+`LinkedHashMap` + `synchronizedMap` construction per invocation — it was invisible while everything reported one number.
+
+**Results:** `test-output/delete-grid-unbound-v2.json` (the first run, `delete-grid-unbound.json`, is contaminated — do
+not quote it). Headlines:
+
+- **The fence cost is ~16 ns, flat across all 12 cells** (13.8–17.0). That is what the synced lane pays and the drain does not.
+- **The `wrappedUnbound` control does not work.** `MapArr` has no `arraycopy` tail path on remove — it always shifts an
+  interleaved pair array scalar-ly, while the holder `arraycopy`s a dense `long[]` + dense `Object[]` above
+  `ARRAYCOPY_TAIL`. It is a different algorithm, not a different layout, so the ratio inverts at n≥30 and the holder
+  wins 1.2–1.7×. `MapArr` models neither shipping (`LinkedHashMap` unlink) nor a competent array delete.
+- **Against the shipped unlink the unbound holder is 0.77–1.35×** — a wash at small n, 1.35× worse at n=50 idx=1, better
+  once the delete index passes ~40% of the scope.
+- **`ARRAYCOPY_TAIL` is load-bearing on delete**, not just on put. It is what holds parity at n≥30.
+
+This invalidates the delete rows in `delete-grid*.json` **for the unbound lane only** — those captures remain the synced
+lane's numbers and are still valid as such, but they are not what the drain pays.
+
 ### Remove lane: `dropIndex` moved onto the hit paths
 
 `remove( Key )` no longer invalidates the sidecar index before scanning. The drop now sits inside the two `removeBound`
@@ -73,7 +129,10 @@ answer the question, and both are recorded here because they will look correct t
 ### `RESULTS.md` gains a DELETE section and a routing guide
 
 The four shape tables all exclude delete, which made the holder look like a win everywhere. `RESULTS.md` §DELETE now carries
-the shift grid (ratio 1.21×–1.89×, growing with `n` and shrinking toward the tail), the sidecar invariant, and the caveats.
+the shift grid (ratio 1.21×–1.89×), the sidecar invariant, and the caveats.
+
+*Superseded 2026-12-08 — that 1.21×–1.89× ratio is the **bound** lane. The drain runs unbound: see the `DeleteBench` entry
+at the top of this section for the 0.77–1.35× that actually applies.*
 The guide at the top of the file routes a question to a table, because the sections are ordered by capture date, not by what
 they answer.
 
