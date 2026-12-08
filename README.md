@@ -203,6 +203,15 @@ That contradicts the **~72%** cost of `-XX:-UseSuperWord` recorded elsewhere, an
 - **`bh.consume()` once, after the loop.** Inside the fill loop it adds ~1.5–2 ns/iter and flattens exactly the curve being measured.
 - **`@State( Scope.Benchmark )` for immutable inputs only** — keys, templates, the prebuilt bound holder. Anything written goes in `Scratch`.
 - **One-op cells cannot resolve sub-ns work** (`*Only`). Retired; use same-`n` comparisons.
+- **A stale `jmh.lock` in `%TEMP%` refuses every run.** JMH treats the file's *existence* as "another instance is running" and aborts with `Another JMH instance might be running. Unable to acquire the JMH lock`. Nothing cleans it up: `verify.bat` runs JMH and can leave one behind, and a killed or crashed run definitely does. The symptom is a run that exits in under a second with no results. Check and clear it before blaming your code:
+
+  ```sh
+  ls -la "$TEMP/jmh.lock"    # or C:/Users/<you>/AppData/Local/Temp/jmh.lock
+  rm -f "$TEMP/jmh.lock"
+  ```
+
+  `ci/gate.sh` passes `-Djmh.ignoreLock=true` throughout — legitimately, because it runs shards concurrently on purpose. **Do not copy that flag into a hand run**: it exists to disable the very guard that stops two JMH instances fighting over one host, and two concurrent grids give numbers neither one earned.
+- **Do not drive `run.bat` from Git Bash with multi-value params.** MSYS re-tokenises a batch file's arguments, so `-p size=5,13,30,50` arrives as `size 5 13 30 50` and JMH dies with `Unable to parse parameter string "size"`. Either invoke `java -jar target/benchmarks.jar` directly from bash (quoting every `-p`), or run `run.bat` from `cmd`.
 ## jcstress shapes
 
 | Test | What it must never show |
